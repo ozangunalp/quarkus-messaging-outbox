@@ -8,7 +8,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.microprofile.reactive.messaging.Message;
 import org.junit.jupiter.api.BeforeEach;
@@ -17,6 +19,7 @@ import org.junit.jupiter.api.Test;
 import io.quarkiverse.messaging.outbox.runtime.OutboxConfig;
 import io.quarkiverse.messaging.outbox.runtime.relay.Dispatcher;
 import io.quarkiverse.messaging.outbox.runtime.relay.OrderingPolicy;
+import io.quarkiverse.messaging.outbox.spi.OutboxDelivery;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecord;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecordMapper;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecordSink;
@@ -206,5 +209,115 @@ class DispatcherTest {
         downstream.getItems().get(0).ack().toCompletableFuture().join();
         assertThat(source.events).containsExactly("delivered m-1");
         assertThat(sent()).containsExactly("m-1");
+    }
+
+    // --- Delivery gate tests ---
+
+    static class FakeDelivery implements OutboxDelivery {
+
+        final List<String> sentRecords = new ArrayList<>();
+        Set<Long> openResult = Set.of();
+        Throwable openFailure;
+
+        @Override
+        public Uni<Set<Long>> open() {
+            if (openFailure != null) {
+                return Uni.createFrom().failure(openFailure);
+            }
+            return Uni.createFrom().item(openResult);
+        }
+
+        @Override
+        public void send(OutboxRecord record, Message<?> message) {
+            sentRecords.add(payload(record));
+        }
+    }
+
+    private Dispatcher dispatcherWithDelivery(OrderingPolicy policy, int maxAttempts, FakeDelivery delivery) {
+        OutboxConfig config = new OutboxConfig(100, maxAttempts, Duration.ofMillis(500), Duration.ofMinutes(1),
+                Duration.ofSeconds(5), Duration.ofSeconds(30), "unused", "delete", 1024);
+        Dispatcher dispatcher = new Dispatcher(policy, config, new StringMapper(), List.of(), Clock.systemUTC(),
+                "test-channel", Runnable::run, (delayMs, action) -> timers.add(action), source);
+        AtomicReference<Throwable> openFailed = new AtomicReference<>();
+        dispatcher.start(delivery, openFailed::set);
+        return dispatcher;
+    }
+
+    @Test
+    void gate_holdsRecordsUntilOpen() {
+        FakeDelivery delivery = new FakeDelivery();
+        Dispatcher dispatcher = dispatcherWithDelivery(OrderingPolicy.STRICT, -1, delivery);
+
+        dispatcher.accept(List.of(record("m-1", null), record("m-2", null)));
+
+        // With Runnable::run context, the gate opens synchronously during accept()
+        assertThat(delivery.sentRecords).containsExactly("m-1");
+        assertThat(dispatcher.heldIds()).hasSize(2);
+    }
+
+    @Test
+    void gate_skipSetSettlesWithoutSending() {
+        FakeDelivery delivery = new FakeDelivery();
+        OutboxRecord r1 = record("m-1", null);
+        r1.setSeq(100);
+        OutboxRecord r2 = record("m-2", null);
+        r2.setSeq(200);
+        OutboxRecord r3 = record("m-3", null);
+        r3.setSeq(300);
+
+        delivery.openResult = Set.of(100L, 300L);
+        Dispatcher dispatcher = dispatcherWithDelivery(OrderingPolicy.NONE, -1, delivery);
+
+        dispatcher.accept(List.of(r1, r2, r3));
+
+        // Only m-2 should be sent; m-1 and m-3 are in the skip set
+        assertThat(delivery.sentRecords).containsExactly("m-2");
+        assertThat(source.events).containsExactly("delivered m-1", "delivered m-3");
+    }
+
+    @Test
+    void gate_skipSetSettlesOrderedRecordHead() {
+        FakeDelivery delivery = new FakeDelivery();
+        OutboxRecord r1 = record("A-1", "A");
+        r1.setSeq(100);
+        OutboxRecord r2 = record("A-2", "A");
+        r2.setSeq(200);
+
+        delivery.openResult = Set.of(100L);
+        Dispatcher dispatcher = dispatcherWithDelivery(OrderingPolicy.KEY, -1, delivery);
+
+        dispatcher.accept(List.of(r1, r2));
+
+        // A-1 is skipped, so the group advances to A-2
+        assertThat(delivery.sentRecords).containsExactly("A-2");
+        assertThat(source.events).containsExactly("delivered A-1");
+    }
+
+    @Test
+    void gate_openFailureReportsToCallback() {
+        FakeDelivery delivery = new FakeDelivery();
+        delivery.openFailure = new RuntimeException("open failed");
+
+        AtomicReference<Throwable> failureRef = new AtomicReference<>();
+        OutboxConfig config = new OutboxConfig(100, -1, Duration.ofMillis(500), Duration.ofMinutes(1),
+                Duration.ofSeconds(5), Duration.ofSeconds(30), "unused", "delete", 1024);
+        Dispatcher dispatcher = new Dispatcher(OrderingPolicy.STRICT, config, new StringMapper(), List.of(),
+                Clock.systemUTC(), "test-channel", Runnable::run, (delayMs, action) -> timers.add(action), source);
+        dispatcher.start(delivery, failureRef::set);
+
+        dispatcher.accept(List.of(record("m-1", null)));
+
+        assertThat(failureRef.get()).isNotNull().hasMessage("open failed");
+        assertThat(delivery.sentRecords).isEmpty();
+    }
+
+    @Test
+    void delivery_sendIsCalledInsteadOfEmitter() {
+        FakeDelivery delivery = new FakeDelivery();
+        Dispatcher dispatcher = dispatcherWithDelivery(OrderingPolicy.NONE, -1, delivery);
+
+        dispatcher.accept(List.of(record("m-1", null), record("m-2", null)));
+
+        assertThat(delivery.sentRecords).containsExactly("m-1", "m-2");
     }
 }

@@ -23,6 +23,7 @@ import org.jboss.logging.Logger;
 
 import io.quarkiverse.messaging.outbox.OutboxMetadata;
 import io.quarkiverse.messaging.outbox.runtime.OutboxConfig;
+import io.quarkiverse.messaging.outbox.spi.OutboxDelivery;
 import io.quarkiverse.messaging.outbox.spi.OutboxMetadataConverter;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecord;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecordMapper;
@@ -33,6 +34,9 @@ import io.smallrye.mutiny.subscription.MultiEmitter;
 
 /**
  * Sends records downstream and reports each outcome to the {@link OutboxRecordSource}.
+ * <p>
+ * Records are sent through an {@link OutboxDelivery}. The default {@link ChannelDelivery} forwards them to the
+ * channel's connector through its {@link MultiEmitter}. A custom delivery can send directly to a broker.
  * <p>
  * Ordered records go through a {@link KeyGroup}, which sends one at a time and retries a failed one in place.
  * Unordered records are sent as they arrive. The {@link OrderingPolicy} decides which is which.
@@ -62,7 +66,7 @@ public final class Dispatcher implements OutboxRecordSink, KeyGroup.GroupListene
     private final Timer timer;
     private final OutboxRecordSource source;
 
-    private MultiEmitter<? super Message<?>> emitter;
+    private OutboxDelivery delivery;
     private boolean stopped = true;
     /**
      * Changes every time the held records are dropped. Timers and ack or nack callbacks remember the value
@@ -75,6 +79,17 @@ public final class Dispatcher implements OutboxRecordSink, KeyGroup.GroupListene
     /** Records accepted and not finished: queued in a group, waiting for a retry, or sent downstream. */
     private final Map<UUID, OutboxRecord> held = new HashMap<>();
     private final Map<String, KeyGroup> groups = new HashMap<>();
+
+    /** Whether the delivery has been opened and is ready to send. */
+    private boolean gateOpen;
+    /** Whether {@link OutboxDelivery#open()} is in flight. */
+    private boolean gateOpening;
+    /** Seqs of records the destination already has: settled instead of sent. */
+    private Set<Long> skipSeqs = Set.of();
+    /** Unordered records accepted while the gate was closed. */
+    private List<OutboxRecord> pendingUnordered = new ArrayList<>();
+    /** Called when {@link OutboxDelivery#open()} fails. */
+    private Consumer<Throwable> onOpenFailed;
 
     public Dispatcher(OrderingPolicy policy, OutboxConfig config, OutboxRecordMapper mapper,
             List<OutboxMetadataConverter> metadataConverters, Clock clock, String channel, Executor context,
@@ -92,11 +107,22 @@ public final class Dispatcher implements OutboxRecordSink, KeyGroup.GroupListene
 
     // --- Lifecycle ---
 
-    /** Starts sending to a new downstream subscriber. */
-    public void start(MultiEmitter<? super Message<?>> emitter) {
+    /** Starts sending through the given delivery. */
+    public void start(OutboxDelivery delivery, Consumer<Throwable> onOpenFailed) {
         dropAll();
-        this.emitter = emitter;
+        this.delivery = delivery;
+        this.onOpenFailed = onOpenFailed;
         this.stopped = false;
+        this.gateOpen = false;
+        this.gateOpening = false;
+        this.skipSeqs = Set.of();
+        this.pendingUnordered = new ArrayList<>();
+    }
+
+    /** Starts sending to a new downstream subscriber, using the default channel delivery. */
+    public void start(MultiEmitter<? super Message<?>> emitter) {
+        start(new ChannelDelivery(emitter::emit), failure -> {
+        });
     }
 
     /** Stops sending new records. Messages already sent can still be acked or nacked. */
@@ -123,6 +149,10 @@ public final class Dispatcher implements OutboxRecordSink, KeyGroup.GroupListene
         held.clear();
         groups.clear();
         awaitingAck = 0;
+        gateOpen = false;
+        gateOpening = false;
+        skipSeqs = Set.of();
+        pendingUnordered.clear();
         runWhenIdle();
         return dropped;
     }
@@ -153,14 +183,54 @@ public final class Dispatcher implements OutboxRecordSink, KeyGroup.GroupListene
             }
             String groupName = policy.groupOf(record);
             if (groupName == null) {
-                emit(null, record);
+                if (gateOpen) {
+                    emit(null, record);
+                } else {
+                    pendingUnordered.add(record);
+                }
             } else {
                 KeyGroup group = groups.computeIfAbsent(groupName, name -> new KeyGroup(name, clock, this::runAt, this));
                 group.add(record);
                 touched.add(group);
             }
         }
-        touched.forEach(KeyGroup::start);
+        if (gateOpen) {
+            touched.forEach(KeyGroup::start);
+        }
+        if (!gateOpen && !gateOpening) {
+            openGate();
+        }
+    }
+
+    // --- Gate ---
+
+    private void openGate() {
+        gateOpening = true;
+        long gen = generation;
+        delivery.open().emitOn(context).subscribe().with(
+                seqs -> {
+                    if (gen != generation) {
+                        return;
+                    }
+                    gateOpening = false;
+                    gateOpen = true;
+                    skipSeqs = seqs;
+                    List<OutboxRecord> pending = pendingUnordered;
+                    pendingUnordered = new ArrayList<>();
+                    for (OutboxRecord record : pending) {
+                        if (held.containsKey(record.getId())) {
+                            emit(null, record);
+                        }
+                    }
+                    new ArrayList<>(groups.values()).forEach(KeyGroup::start);
+                },
+                failure -> {
+                    if (gen != generation) {
+                        return;
+                    }
+                    gateOpening = false;
+                    onOpenFailed.accept(failure);
+                });
     }
 
     // --- Records going out ---
@@ -182,13 +252,23 @@ public final class Dispatcher implements OutboxRecordSink, KeyGroup.GroupListene
         if (stopped) {
             return; // the record stays held and is given back when the relay shuts down
         }
+        if (skipSeqs.contains(record.getSeq())) {
+            settleSkipped(group, record);
+            return;
+        }
         Message<?> message = toMessage(record);
         if (message == null) {
             finished(group, record); // could not be mapped and was parked
             return;
         }
         awaitingAck++;
-        emitter.emit(withAckAndNack(message, group, record));
+        delivery.send(record, withAckAndNack(message, group, record));
+    }
+
+    private void settleSkipped(KeyGroup group, OutboxRecord record) {
+        awaitingAck++;
+        thenOnContext(generation, source.delivered(record), new CompletableFuture<>(),
+                "record the delivery of skipped", record, () -> finished(group, record));
     }
 
     @SuppressWarnings("unchecked")

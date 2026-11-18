@@ -4,6 +4,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
@@ -99,6 +100,26 @@ public class InMemoryOutboxStore implements OutboxStore {
         record.setClaimedBy(null);
         record.setClaimedUntil(null);
         records.remove(record);
+        return Uni.createFrom().voidItem();
+    }
+
+    @Override
+    public Uni<Void> delivered(Collection<Long> seqs, boolean keep) {
+        for (long seq : seqs) {
+            records.stream().filter(r -> r.getSeq() == seq).findFirst().ifPresent(r -> {
+                deliveredCount++;
+                if (leaseLost) {
+                    return;
+                }
+                r.setStatus(OutboxRecord.STATUS_SENT);
+                r.setClaimedBy(null);
+                r.setClaimedUntil(null);
+                records.remove(r);
+            });
+        }
+        if (leaseLost) {
+            return Uni.createFrom().failure(new LeaseLostException("lease lost for " + ownerId));
+        }
         return Uni.createFrom().voidItem();
     }
 

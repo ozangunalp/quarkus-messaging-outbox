@@ -83,6 +83,13 @@ The SPI, the stores, the mapper, the connectors and the record sources are separ
 - **A takeover clears the previous holder's claims.** `holdLease(lease, acquire)` does this in the acquiring transaction. Otherwise the records behind the claimed ones would be sent first.
 - **Claims are leases too.** A live relay renews its claims. Claims of a dead instance expire after `lease-duration`.
 
+## Delivery SPI (experimental)
+
+- **`OutboxDelivery` decouples how records reach their destination.** The default `ChannelDelivery` forwards to the channel's connector through its `MultiEmitter`, exactly as the dispatcher did before. A custom delivery, selected by `outbox.relay.delivery` and `@Identifier`, can send directly to a broker.
+- **An open gate.** After a start or restart, the dispatcher calls `delivery.open()` before the first send. Records accepted meanwhile are held. `open()` returns the seqs the destination already has; those records are settled through the source instead of sent.
+- **Lifecycle on the relay.** The relay closes the delivery on lost access, shutdown, and source failure. After a close, the dispatcher's gate resets; the next `accept()` triggers a new `open()`.
+- **Batch mode is declared but not wired.** `batched()`, `hasRoomFor()`, `commit()` and `abort()` have defaults and are not called. They are in the interface so that a transactional delivery can be added without changing the SPI.
+
 ## Debezium record source (experimental)
 
 - **Built on the Debezium embedded engine, as an `OutboxRecordSource`.** It sends through the same dispatcher and connector as polling, so ordering, retries and channel configuration behave the same.
@@ -107,11 +114,7 @@ The SPI, the stores, the mapper, the connectors and the record sources are separ
 
 ## Future work
 
-- **Exactly-once into Kafka.**
-  - The relay sends a batch and a progress record in one Kafka transaction, with one `transactional.id` per channel. The producer epoch then fences a stale holder, like the lease does.
-  - For polling, the progress record lists the delivered but not yet deleted ids, because a `seq` watermark could skip a record that commits late.
-  - For the Debezium source, it holds the engine offset, which is in commit order.
-  - Consumers read with `read_committed`.
+- **Exactly-once into Kafka.** The delivery SPI provides the hook; a `KafkaTransactionalDelivery` will use the dispatcher's batch mode to send records and a progress record in one Kafka transaction.
 - **Commit-order sequencing.** These options are opt-in, because each one costs throughput or ties the extension to PostgreSQL:
   - a commit-time advisory lock on PostgreSQL (a deferred trigger);
   - a per-channel counter row, on any database;

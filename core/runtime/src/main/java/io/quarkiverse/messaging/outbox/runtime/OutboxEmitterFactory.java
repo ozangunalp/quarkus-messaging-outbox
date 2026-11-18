@@ -26,6 +26,7 @@ import org.eclipse.microprofile.config.Config;
 import org.eclipse.microprofile.reactive.messaging.Channel;
 
 import io.quarkiverse.messaging.outbox.OutboxEmitter;
+import io.quarkiverse.messaging.outbox.spi.OutboxDelivery;
 import io.quarkiverse.messaging.outbox.spi.OutboxMetadataConverter;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecordMapper;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecordSource;
@@ -70,7 +71,12 @@ public class OutboxEmitterFactory implements EmitterFactory<OutboxEmitterImpl<Ob
     @Any
     Instance<OutboxRecordSource.Factory> sourceFactories;
 
+    @Inject
+    @Any
+    Instance<OutboxDelivery.Factory> deliveryFactories;
+
     private static final String POLLING_SOURCE = "polling";
+    private static final String CHANNEL_DELIVERY = "channel";
 
     private final Map<String, Config> channelConfigs = new ConcurrentHashMap<>();
     private final List<OutboxRelay> relays = new CopyOnWriteArrayList<>();
@@ -118,8 +124,9 @@ public class OutboxEmitterFactory implements EmitterFactory<OutboxEmitterImpl<Ob
         OutboxRelay relay = null;
         if (outboxConfig.relayEnabled()) {
             OutboxRecordSource.Factory sourceFactory = resolveSourceFactory(channelConfig, channelName);
+            OutboxDelivery.Factory deliveryFactory = resolveDeliveryFactory(channelConfig, channelName);
             relay = new OutboxRelay(store, mapper, converters, outboxConfig, Clock.systemUTC(), channelName, vertx,
-                    sourceFactory, channelConfig);
+                    sourceFactory, channelConfig, deliveryFactory);
             relays.add(relay);
         }
         return new OutboxEmitterImpl<>(channelName, store, mapper, relay, converters, extractor, outboxConfig);
@@ -139,6 +146,24 @@ public class OutboxEmitterFactory implements EmitterFactory<OutboxEmitterImpl<Ob
         if (selected.isUnsatisfied()) {
             throw new IllegalStateException("Unknown outbox record source '" + sourceId + "' for channel '"
                     + channelName + "'. Use '" + POLLING_SOURCE + "', or add the extension that provides it.");
+        }
+        return selected.get();
+    }
+
+    /**
+     * The delivery named by {@code outbox.relay.delivery}, or {@code null} for the built-in channel delivery.
+     * Other deliveries are beans implementing {@link OutboxDelivery.Factory}, qualified with {@code @Identifier}.
+     */
+    private OutboxDelivery.Factory resolveDeliveryFactory(Config channelConfig, String channelName) {
+        String deliveryId = channelConfig == null ? CHANNEL_DELIVERY
+                : channelConfig.getOptionalValue("outbox.relay.delivery", String.class).orElse(CHANNEL_DELIVERY);
+        if (CHANNEL_DELIVERY.equals(deliveryId)) {
+            return null;
+        }
+        Instance<OutboxDelivery.Factory> selected = deliveryFactories.select(Identifier.Literal.of(deliveryId));
+        if (selected.isUnsatisfied()) {
+            throw new IllegalStateException("Unknown outbox delivery '" + deliveryId + "' for channel '"
+                    + channelName + "'. Use '" + CHANNEL_DELIVERY + "', or add the extension that provides it.");
         }
         return selected.get();
     }

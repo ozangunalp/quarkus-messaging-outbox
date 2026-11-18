@@ -2,6 +2,7 @@ package io.quarkiverse.messaging.outbox.spi;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
 
@@ -32,6 +33,20 @@ public interface OutboxStore {
 
     /** Marks a record as delivered: deletes it, or marks it as {@code SENT} when {@code keep} is true. */
     Uni<Void> delivered(OutboxRecord record, boolean keep);
+
+    /**
+     * Marks the records with the given seqs as delivered, in one statement. Implementations should override
+     * this for efficiency. The default loops over {@link #delivered(OutboxRecord, boolean)}.
+     */
+    default Uni<Void> delivered(Collection<Long> seqs, boolean keep) {
+        Uni<Void> chain = Uni.createFrom().voidItem();
+        for (long seq : seqs) {
+            OutboxRecord r = new OutboxRecord();
+            r.setSeq(seq);
+            chain = chain.chain(() -> delivered(r, keep));
+        }
+        return chain;
+    }
 
     /** Records a failed delivery attempt: sets the next attempt time and the error message. */
     Uni<Void> retry(OutboxRecord record, Instant nextAttempt, Throwable failure);

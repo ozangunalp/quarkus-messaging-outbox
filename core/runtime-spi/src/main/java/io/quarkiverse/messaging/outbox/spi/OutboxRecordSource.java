@@ -68,6 +68,17 @@ public interface OutboxRecordSource {
     /** The broker acknowledged the record. */
     Uni<Void> delivered(OutboxRecord record);
 
+    /**
+     * The broker acknowledged a batch of records. The default loops over {@link #delivered(OutboxRecord)}.
+     */
+    default Uni<Void> delivered(List<OutboxRecord> records) {
+        Uni<Void> chain = Uni.createFrom().voidItem();
+        for (OutboxRecord record : records) {
+            chain = chain.chain(() -> delivered(record));
+        }
+        return chain;
+    }
+
     /** A send failed. The relay will try again at {@code nextAttempt}. */
     Uni<Void> failed(OutboxRecord record, Instant nextAttempt, Throwable failure);
 
