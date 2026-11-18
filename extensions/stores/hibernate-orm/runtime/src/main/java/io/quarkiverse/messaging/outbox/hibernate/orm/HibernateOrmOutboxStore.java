@@ -307,6 +307,11 @@ public class HibernateOrmOutboxStore implements OutboxStore {
                     checkLeaseOwnership(session);
                     for (OutboxRecord record : records) {
                         OutboxRecordEntity entity = findRecord(session, record.getId());
+                        if (entity == null) {
+                            // Already delivered and deleted: there is no claim left to release. Failing here would
+                            // roll back the release of the other records, which would wait for their claims to expire.
+                            continue;
+                        }
                         entity.setClaimedBy(null);
                         entity.setClaimedUntil(null);
                         session.update(entity);

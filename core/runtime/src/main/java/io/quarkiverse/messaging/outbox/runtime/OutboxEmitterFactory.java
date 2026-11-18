@@ -124,7 +124,7 @@ public class OutboxEmitterFactory implements EmitterFactory<OutboxEmitterImpl<Ob
         OutboxRelay relay = null;
         if (outboxConfig.relayEnabled()) {
             OutboxRecordSource.Factory sourceFactory = resolveSourceFactory(channelConfig, channelName);
-            OutboxDelivery.Factory deliveryFactory = resolveDeliveryFactory(channelConfig, channelName);
+            OutboxDelivery.Factory deliveryFactory = resolveDeliveryFactory(channelConfig, channelName, outboxConfig);
             relay = new OutboxRelay(store, mapper, converters, outboxConfig, Clock.systemUTC(), channelName, vertx,
                     sourceFactory, channelConfig, deliveryFactory);
             relays.add(relay);
@@ -154,7 +154,8 @@ public class OutboxEmitterFactory implements EmitterFactory<OutboxEmitterImpl<Ob
      * The delivery named by {@code outbox.relay.delivery}, or {@code null} for the built-in channel delivery.
      * Other deliveries are beans implementing {@link OutboxDelivery.Factory}, qualified with {@code @Identifier}.
      */
-    private OutboxDelivery.Factory resolveDeliveryFactory(Config channelConfig, String channelName) {
+    private OutboxDelivery.Factory resolveDeliveryFactory(Config channelConfig, String channelName,
+            OutboxConfig outboxConfig) {
         String deliveryId = channelConfig == null ? CHANNEL_DELIVERY
                 : channelConfig.getOptionalValue("outbox.relay.delivery", String.class).orElse(CHANNEL_DELIVERY);
         if (CHANNEL_DELIVERY.equals(deliveryId)) {
@@ -165,7 +166,19 @@ public class OutboxEmitterFactory implements EmitterFactory<OutboxEmitterImpl<Ob
             throw new IllegalStateException("Unknown outbox delivery '" + deliveryId + "' for channel '"
                     + channelName + "'. Use '" + CHANNEL_DELIVERY + "', or add the extension that provides it.");
         }
+        validateBatchedDeliveryConfig(deliveryId, channelName, outboxConfig);
         return selected.get();
+    }
+
+    private void validateBatchedDeliveryConfig(String deliveryId, String channelName, OutboxConfig outboxConfig) {
+        if (outboxConfig.isFallback()) {
+            throw new IllegalStateException("Delivery '" + deliveryId + "' on channel '" + channelName
+                    + "' does not support outbox.mode=fallback");
+        }
+        if ("none".equals(outboxConfig.ordering())) {
+            throw new IllegalStateException("Delivery '" + deliveryId + "' on channel '" + channelName
+                    + "' requires outbox.ordering=strict or outbox.ordering=key, but it is set to 'none'");
+        }
     }
 
     private OutboxStore.Factory resolveStoreFactory(OutboxConfig config, String channelName) {

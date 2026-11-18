@@ -6,6 +6,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -16,6 +17,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import org.eclipse.microprofile.reactive.messaging.Message;
 import org.eclipse.microprofile.reactive.messaging.Metadata;
@@ -40,6 +42,11 @@ import io.smallrye.mutiny.subscription.MultiEmitter;
  * <p>
  * Ordered records go through a {@link KeyGroup}, which sends one at a time and retries a failed one in place.
  * Unordered records are sent as they arrive. The {@link OrderingPolicy} decides which is which.
+ * <p>
+ * <b>Batch mode.</b> When the delivery is {@linkplain OutboxDelivery#batched() batched}, acks are tentative:
+ * the record moves into the open batch and its group advances. The batch is committed atomically when nothing
+ * is in flight and either nothing is ready to send or the batch is full. A nack or a failed commit aborts the
+ * batch and rewinds its records into their groups.
  * <p>
  * Not thread-safe: every method runs on the relay's context. Ack and nack calls arrive on other threads and
  * are moved onto that context first.
@@ -80,16 +87,49 @@ public final class Dispatcher implements OutboxRecordSink, KeyGroup.GroupListene
     private final Map<UUID, OutboxRecord> held = new HashMap<>();
     private final Map<String, KeyGroup> groups = new HashMap<>();
 
-    /** Whether the delivery has been opened and is ready to send. */
-    private boolean gateOpen;
-    /** Whether {@link OutboxDelivery#open()} is in flight. */
-    private boolean gateOpening;
+    /** Whether the delivery is open, and so ready to send. */
+    private enum Gate {
+        CLOSED,
+        /** {@link OutboxDelivery#open()} is in flight. */
+        OPENING,
+        OPEN
+    }
+
+    private Gate gate = Gate.CLOSED;
     /** Seqs of records the destination already has: settled instead of sent. */
     private Set<Long> skipSeqs = Set.of();
     /** Unordered records accepted while the gate was closed. */
     private List<OutboxRecord> pendingUnordered = new ArrayList<>();
     /** Called when {@link OutboxDelivery#open()} fails. */
     private Consumer<Throwable> onOpenFailed;
+
+    // --- Batch mode state ---
+
+    /** Whether the delivery groups sends into atomic batches. */
+    private boolean batched;
+    /** Records tentatively acked in the current batch. */
+    private final List<OutboxRecord> batch = new ArrayList<>();
+
+    /** Where the open batch stands. */
+    private enum BatchPhase {
+        /** Records are sent into it. */
+        FILLING,
+        /** It is being committed, then its records deleted from the outbox. */
+        COMMITTING,
+        /** It is being aborted: from the failure that caused it until its records are rewound. */
+        ABORTING
+    }
+
+    private BatchPhase phase = BatchPhase.FILLING;
+    /**
+     * Changes every time a batch is aborted. An ack or nack remembers the value of its send, and an outcome for a
+     * send of an aborted batch only counts it as no longer in flight: its record is sent again after the rewind.
+     */
+    private long batchEpoch;
+    /** Whether the recovery delete (store.delivered for skip seqs) has not completed yet. */
+    private boolean recoveryPending;
+    /** Deletes the skip seqs from the outbox after recovery. Null when recovery is not needed. */
+    private Function<Set<Long>, Uni<Void>> recoveryAction;
 
     public Dispatcher(OrderingPolicy policy, OutboxConfig config, OutboxRecordMapper mapper,
             List<OutboxMetadataConverter> metadataConverters, Clock clock, String channel, Executor context,
@@ -107,16 +147,27 @@ public final class Dispatcher implements OutboxRecordSink, KeyGroup.GroupListene
 
     // --- Lifecycle ---
 
-    /** Starts sending through the given delivery. */
-    public void start(OutboxDelivery delivery, Consumer<Throwable> onOpenFailed) {
+    /**
+     * Starts sending through the given delivery.
+     *
+     * @param recoveryAction deletes skip-set seqs from the outbox, for batched deliveries; may be {@code null}
+     */
+    public void start(OutboxDelivery delivery, Consumer<Throwable> onOpenFailed,
+            Function<Set<Long>, Uni<Void>> recoveryAction) {
         dropAll();
         this.delivery = delivery;
         this.onOpenFailed = onOpenFailed;
+        this.batched = delivery.batched();
+        this.recoveryAction = recoveryAction;
         this.stopped = false;
-        this.gateOpen = false;
-        this.gateOpening = false;
+        this.gate = Gate.CLOSED;
         this.skipSeqs = Set.of();
         this.pendingUnordered = new ArrayList<>();
+    }
+
+    /** Starts sending through the given delivery, without recovery. */
+    public void start(OutboxDelivery delivery, Consumer<Throwable> onOpenFailed) {
+        start(delivery, onOpenFailed, null);
     }
 
     /** Starts sending to a new downstream subscriber, using the default channel delivery. */
@@ -132,7 +183,7 @@ public final class Dispatcher implements OutboxRecordSink, KeyGroup.GroupListene
 
     /** Runs the action once no sent message is waiting for its ack or nack. */
     public void whenIdle(Runnable action) {
-        if (awaitingAck == 0) {
+        if (awaitingAck == 0 && phase != BatchPhase.COMMITTING) {
             action.run();
         } else {
             whenIdle = action;
@@ -149,10 +200,13 @@ public final class Dispatcher implements OutboxRecordSink, KeyGroup.GroupListene
         held.clear();
         groups.clear();
         awaitingAck = 0;
-        gateOpen = false;
-        gateOpening = false;
+        gate = Gate.CLOSED;
         skipSeqs = Set.of();
         pendingUnordered.clear();
+        batch.clear();
+        phase = BatchPhase.FILLING;
+        batchEpoch++;
+        recoveryPending = false;
         runWhenIdle();
         return dropped;
     }
@@ -181,9 +235,9 @@ public final class Dispatcher implements OutboxRecordSink, KeyGroup.GroupListene
             if (held.putIfAbsent(record.getId(), record) != null) {
                 continue; // already here
             }
-            String groupName = policy.groupOf(record);
+            String groupName = batched ? batchGroupOf(record) : policy.groupOf(record);
             if (groupName == null) {
-                if (gateOpen) {
+                if (gate == Gate.OPEN) {
                     emit(null, record);
                 } else {
                     pendingUnordered.add(record);
@@ -194,27 +248,38 @@ public final class Dispatcher implements OutboxRecordSink, KeyGroup.GroupListene
                 touched.add(group);
             }
         }
-        if (gateOpen) {
+        if (gate == Gate.OPEN) {
             touched.forEach(KeyGroup::start);
-        }
-        if (!gateOpen && !gateOpening) {
+        } else if (gate == Gate.CLOSED) {
             openGate();
         }
+    }
+
+    /**
+     * The group of a record in batch mode, where every record has one, so that an abort can rewind it. A batched
+     * delivery refuses {@code ordering=none}, so the records without a group are the keyless ones of a {@code key}
+     * channel: they share one group, and are sent one after another, in seq order.
+     */
+    private String batchGroupOf(OutboxRecord record) {
+        String groupName = policy.groupOf(record);
+        return groupName == null ? "" : groupName;
     }
 
     // --- Gate ---
 
     private void openGate() {
-        gateOpening = true;
+        gate = Gate.OPENING;
         long gen = generation;
         delivery.open().emitOn(context).subscribe().with(
                 seqs -> {
                     if (gen != generation) {
                         return;
                     }
-                    gateOpening = false;
-                    gateOpen = true;
+                    gate = Gate.OPEN;
                     skipSeqs = seqs;
+                    if (batched && !seqs.isEmpty() && recoveryAction != null) {
+                        startRecovery(gen, seqs);
+                    }
                     List<OutboxRecord> pending = pendingUnordered;
                     pendingUnordered = new ArrayList<>();
                     for (OutboxRecord record : pending) {
@@ -228,8 +293,29 @@ public final class Dispatcher implements OutboxRecordSink, KeyGroup.GroupListene
                     if (gen != generation) {
                         return;
                     }
-                    gateOpening = false;
+                    gate = Gate.CLOSED;
                     onOpenFailed.accept(failure);
+                });
+    }
+
+    private void startRecovery(long gen, Set<Long> seqs) {
+        recoveryPending = true;
+        recoveryAction.apply(seqs).emitOn(context).subscribe().with(
+                v -> {
+                    if (gen == generation) {
+                        recoveryPending = false;
+                        tryCommit();
+                    }
+                },
+                e -> {
+                    if (gen == generation) {
+                        log.warnf(e, "Outbox recovery delete failed on channel '%s', retrying", channel);
+                        timer.after(config.backoffInitial().toMillis(), () -> {
+                            if (gen == generation) {
+                                startRecovery(gen, seqs);
+                            }
+                        });
+                    }
                 });
     }
 
@@ -252,8 +338,29 @@ public final class Dispatcher implements OutboxRecordSink, KeyGroup.GroupListene
         if (stopped) {
             return; // the record stays held and is given back when the relay shuts down
         }
+        if (gate != Gate.OPEN) {
+            // The delivery is being opened again after a failed commit: the groups start once it is open.
+            if (group != null) {
+                group.pause();
+            }
+            return;
+        }
         if (skipSeqs.contains(record.getSeq())) {
             settleSkipped(group, record);
+            return;
+        }
+        if (batched && phase != BatchPhase.FILLING) {
+            // The transaction is closing: the group sends again once the batch is committed or rewound.
+            if (group != null) {
+                group.pause();
+            }
+            return;
+        }
+        if (batched && !delivery.hasRoomFor(record)) {
+            if (group != null) {
+                group.pause();
+            }
+            tryCommit();
             return;
         }
         Message<?> message = toMessage(record);
@@ -274,11 +381,13 @@ public final class Dispatcher implements OutboxRecordSink, KeyGroup.GroupListene
     @SuppressWarnings("unchecked")
     private Message<?> withAckAndNack(Message<?> message, KeyGroup group, OutboxRecord record) {
         long gen = generation;
+        long epoch = batchEpoch;
+        boolean tentative = batched;
         // A message is settled once: a second ack or nack on the same message is ignored.
         AtomicBoolean settled = new AtomicBoolean();
         return ((Message<Object>) message)
-                .withAck(() -> onContextOnce(settled, done -> onAck(gen, group, record, done)))
-                .withNack(error -> onContextOnce(settled, done -> onNack(gen, group, record, error, done)));
+                .withAck(() -> onContextOnce(settled, done -> onAck(gen, epoch, tentative, group, record, done)))
+                .withNack(error -> onContextOnce(settled, done -> onNack(gen, epoch, group, record, error, done)));
     }
 
     private CompletableFuture<Void> onContextOnce(AtomicBoolean settled, Consumer<CompletableFuture<Void>> action) {
@@ -293,34 +402,289 @@ public final class Dispatcher implements OutboxRecordSink, KeyGroup.GroupListene
 
     // --- Outcomes ---
 
-    private void onAck(long gen, KeyGroup group, OutboxRecord record, CompletableFuture<Void> done) {
+    private void onAck(long gen, long epoch, boolean tentative, KeyGroup group, OutboxRecord record,
+            CompletableFuture<Void> done) {
         if (gen != generation) {
-            // The record was dropped here, but the broker has the message: still try to remove it.
+            if (tentative) {
+                // The record only joined a transaction, which the delivery aborted when it was closed: keep it.
+                done.complete(null);
+                return;
+            }
             source.delivered(record).emitOn(context).subscribe().with(v -> done.complete(null), e -> done.complete(null));
+            return;
+        }
+        if (batched) {
+            if (epoch != batchEpoch) {
+                staleBatchOutcome(done);
+                return;
+            }
+            onBatchAck(group, record, done);
             return;
         }
         thenOnContext(gen, source.delivered(record), done, "record the delivery of", record,
                 () -> finished(group, record));
     }
 
-    private void onNack(long gen, KeyGroup group, OutboxRecord record, Throwable error, CompletableFuture<Void> done) {
+    private void onBatchAck(KeyGroup group, OutboxRecord record, CompletableFuture<Void> done) {
+        awaitingAck--;
+        batch.add(record);
+        done.complete(null);
+        if (group != null) {
+            group.headSent();
+            // don't remove an empty group: records may be rewound into it after abort
+        }
+        tryCommit();
+    }
+
+    private void onNack(long gen, long epoch, KeyGroup group, OutboxRecord record, Throwable error,
+            CompletableFuture<Void> done) {
         if (gen != generation) {
             done.complete(null);
             return;
         }
+        if (batched) {
+            if (epoch != batchEpoch) {
+                staleBatchOutcome(done);
+                return;
+            }
+            onBatchNack(gen, group, record, error, done);
+            return;
+        }
+        Failure failure = countFailure(record, error);
+        if (failure.parked()) {
+            thenOnContext(gen, failure.recorded(), done, "park", record, () -> finished(group, record));
+        } else {
+            thenOnContext(gen, failure.recorded(), done, "record the failed attempt of", record,
+                    () -> retryLater(group, record, failure.nextAttempt()));
+        }
+    }
+
+    /**
+     * The outcome of a send that belongs to an aborted batch. Its record stayed at the head of its group, and the
+     * rewind sends it again, so only the in-flight count changes.
+     */
+    private void staleBatchOutcome(CompletableFuture<Void> done) {
+        awaitingAck--;
+        done.complete(null);
+        runWhenIdle();
+        tryCommit();
+    }
+
+    private void onBatchNack(long gen, KeyGroup group, OutboxRecord record, Throwable error,
+            CompletableFuture<Void> done) {
+        awaitingAck--;
+        done.complete(null);
+        // The batch is aborted: stop sending, and ignore the outcomes of its other sends.
+        phase = BatchPhase.ABORTING;
+        batchEpoch++;
+        Failure failure = countFailure(record, error);
+        // The nacked record is still the head of its group: it keeps its place and waits for its retry.
+        // A parked record leaves its group.
+        abortOnceRecorded(gen, failure, record, () -> removeParked(group, record));
+    }
+
+    private void removeParked(KeyGroup group, OutboxRecord record) {
+        held.remove(record.getId());
+        if (group != null) {
+            group.removeHead(record);
+        }
+    }
+
+    // --- Batch commit and abort ---
+
+    private void tryCommit() {
+        if (!batched || batch.isEmpty() || awaitingAck > 0 || phase != BatchPhase.FILLING || recoveryPending) {
+            return;
+        }
+        phase = BatchPhase.COMMITTING;
+        List<OutboxRecord> committed = new ArrayList<>(batch);
+        long gen = generation;
+        delivery.commit(committed).emitOn(context).subscribe().with(
+                v -> {
+                    if (gen != generation) {
+                        return;
+                    }
+                    deleteBatch(gen, committed);
+                },
+                commitError -> {
+                    if (gen != generation) {
+                        return;
+                    }
+                    phase = BatchPhase.FILLING;
+                    batchEpoch++;
+                    OutboxRecord failed = failedRecordOf(commitError, committed);
+                    if (failed != null) {
+                        // Not committed: one record's send failed, after the delivery had acked it.
+                        Throwable cause = commitError.getCause() != null ? commitError.getCause() : commitError;
+                        sendFailedInBatch(gen, failed, cause);
+                        return;
+                    }
+                    log.warnf(commitError, "Outbox commit failed on channel '%s'. Its outcome is unknown: the"
+                            + " delivery is opened again to learn which records the destination has.", channel);
+                    reopenAfterFailedCommit(gen);
+                });
+    }
+
+    /** The record a {@link OutboxDelivery.SendFailedException} names, if it is one of the committed batch. */
+    private static OutboxRecord failedRecordOf(Throwable commitError, List<OutboxRecord> committed) {
+        if (!(commitError instanceof OutboxDelivery.SendFailedException sendFailed)) {
+            return null;
+        }
+        for (OutboxRecord record : committed) {
+            if (record.getId().equals(sendFailed.getRecord().getId())) {
+                return record;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * A record of the batch failed to send, as a nack would have reported: it counts an attempt, or is parked, and
+     * the batch is aborted and sent again. The record waits for its retry in its place.
+     */
+    private void sendFailedInBatch(long gen, OutboxRecord record, Throwable error) {
+        phase = BatchPhase.ABORTING;
+        Failure failure = countFailure(record, error);
+        // The record was tentatively acked, so it is in the batch, not in its group: a parked one leaves the batch.
+        abortOnceRecorded(gen, failure, record, () -> {
+            batch.remove(record);
+            held.remove(record.getId());
+        });
+    }
+
+    /** Once the failure is recorded, removes the record if it was parked, then aborts the batch. */
+    private void abortOnceRecorded(long gen, Failure failure, OutboxRecord record, Runnable removeParked) {
+        Runnable abort = () -> {
+            if (gen != generation) {
+                return;
+            }
+            if (failure.parked()) {
+                removeParked.run();
+            }
+            abortAndRewind();
+        };
+        failure.recorded().emitOn(context).subscribe().with(
+                v -> abort.run(),
+                e -> {
+                    log.warnf(e, "Outbox could not record outcome for record %s on channel '%s'", record.getId(),
+                            channel);
+                    abort.run();
+                });
+    }
+
+    /**
+     * A failed attempt, recorded with the source: the record is parked once it has reached {@code max-attempts}, and
+     * retried at {@code nextAttempt} otherwise.
+     */
+    private record Failure(boolean parked, Instant nextAttempt, Uni<Void> recorded) {
+    }
+
+    /** Counts a failed attempt of the record, and records it with the source as a retry or as parked. */
+    private Failure countFailure(OutboxRecord record, Throwable error) {
         record.setAttempts(record.getAttempts() + 1);
         if (config.maxAttempts() > 0 && record.getAttempts() >= config.maxAttempts()) {
             log.warnf(error, "Outbox parked record %s on channel '%s' after %d attempts. It will not be sent again"
                     + " unless its status is set back to pending.", record.getId(), channel, record.getAttempts());
-            thenOnContext(gen, source.parked(record, error), done, "park", record,
-                    () -> finished(group, record));
-            return;
+            return new Failure(true, null, source.parked(record, error));
         }
         Instant nextAttempt = computeNextAttempt(record.getAttempts());
         logNack(record, error, nextAttempt);
-        thenOnContext(gen, source.failed(record, nextAttempt, error), done, "record the failed attempt of", record,
-                () -> retryLater(group, record, nextAttempt));
+        record.setNextAttemptAt(nextAttempt);
+        return new Failure(false, nextAttempt, source.failed(record, nextAttempt, error));
     }
+
+    private void deleteBatch(long gen, List<OutboxRecord> committed) {
+        source.delivered(committed).emitOn(context).subscribe().with(
+                v -> {
+                    if (gen == generation) {
+                        batchCommitted(committed);
+                    }
+                },
+                e -> {
+                    if (gen == generation) {
+                        log.warnf(e, "Outbox could not delete committed batch on channel '%s', retrying", channel);
+                        retryDeleteBatch(gen, committed);
+                    }
+                });
+    }
+
+    private void retryDeleteBatch(long gen, List<OutboxRecord> committed) {
+        timer.after(config.backoffInitial().toMillis(), () -> {
+            if (gen == generation) {
+                deleteBatch(gen, committed);
+            }
+        });
+    }
+
+    private void batchCommitted(List<OutboxRecord> committed) {
+        batch.clear();
+        phase = BatchPhase.FILLING;
+        for (OutboxRecord record : committed) {
+            held.remove(record.getId());
+        }
+        groups.values().removeIf(KeyGroup::isEmpty);
+        runWhenIdle();
+        source.capacityAvailable();
+        new ArrayList<>(groups.values()).forEach(KeyGroup::start);
+    }
+
+    private void abortAndRewind() {
+        long gen = generation;
+        delivery.abort().emitOn(context).subscribe().with(
+                v -> {
+                    if (gen == generation) {
+                        rewindBatch();
+                    }
+                },
+                e -> {
+                    if (gen == generation) {
+                        rewindBatch();
+                    }
+                });
+    }
+
+    /**
+     * A commit failed and may or may not have gone through. The batch goes back into its groups, and after a
+     * backoff the delivery is opened again: the records it reports are settled, the others are sent again.
+     */
+    private void reopenAfterFailedCommit(long gen) {
+        rewindIntoGroups();
+        gate = Gate.CLOSED;
+        timer.after(config.backoffInitial().toMillis(), () -> {
+            if (gen == generation && gate == Gate.CLOSED) {
+                openGate();
+            }
+        });
+    }
+
+    /**
+     * Puts the records of the aborted batch back at the front of their groups, then starts every group again from
+     * its head, including a group whose head was still in flight in the aborted batch.
+     */
+    private void rewindBatch() {
+        rewindIntoGroups();
+        new ArrayList<>(groups.values()).forEach(KeyGroup::start);
+    }
+
+    /** Puts the records of the open batch back at the front of their groups, which are left paused. */
+    private void rewindIntoGroups() {
+        List<OutboxRecord> toRewind = new ArrayList<>(batch);
+        batch.clear();
+        phase = BatchPhase.FILLING;
+        groups.values().forEach(KeyGroup::pause);
+        Map<String, List<OutboxRecord>> byGroup = new LinkedHashMap<>();
+        for (OutboxRecord r : toRewind) {
+            byGroup.computeIfAbsent(batchGroupOf(r), k -> new ArrayList<>()).add(r);
+        }
+        for (Map.Entry<String, List<OutboxRecord>> entry : byGroup.entrySet()) {
+            KeyGroup group = groups.computeIfAbsent(entry.getKey(),
+                    name -> new KeyGroup(name, clock, this::runAt, this));
+            group.rewind(entry.getValue());
+        }
+        groups.values().removeIf(KeyGroup::isEmpty);
+    }
+
+    // --- Non-batch outcomes ---
 
     /**
      * A nack is logged as a warning on the first attempt and then every {@value #WARN_EVERY_ATTEMPTS} attempts, so a
@@ -410,7 +774,7 @@ public final class Dispatcher implements OutboxRecordSink, KeyGroup.GroupListene
     }
 
     private void runWhenIdle() {
-        if (awaitingAck == 0 && whenIdle != null) {
+        if (awaitingAck == 0 && phase != BatchPhase.COMMITTING && whenIdle != null) {
             Runnable action = whenIdle;
             whenIdle = null;
             action.run();

@@ -59,7 +59,10 @@ public class OutboxDeliveryContext {
 
     /**
      * Signals that this delivery has lost exclusive access to the broker, for example because a
-     * Kafka producer was fenced. The relay treats this like a lease loss.
+     * Kafka producer was fenced. The relay then closes the delivery, gives the records it holds back to the
+     * source and starts the source again, which claims from the oldest record. The channel is not reported down.
+     * <p>
+     * Can be run from any thread: the relay handles it on its own context. Running it more than once is harmless.
      */
     public Runnable getLostAccess() {
         return lostAccess;

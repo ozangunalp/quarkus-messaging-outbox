@@ -40,6 +40,13 @@ public interface OutboxDelivery {
      * Called before the first send after each start. Returns the seqs of records the destination already has,
      * so the dispatcher can skip them instead of sending duplicates.
      * <p>
+     * A batched delivery is also opened again after a failed {@link #commit}, whose outcome is unknown: it must
+     * then discard any open batch and report the records the destination has, including those of the failed
+     * commit if it did go through.
+     * <p>
+     * If the returned Uni fails, no record is sent: the relay reports the channel down and starts again after a
+     * backoff. A delivery that cannot tell what the destination has must fail rather than return an empty set.
+     * <p>
      * The default returns an empty set, which means no records are skipped.
      */
     default Uni<Set<Long>> open() {
@@ -70,6 +77,14 @@ public interface OutboxDelivery {
 
     /**
      * Commits the current batch atomically. Only called when {@link #batched()} is {@code true}.
+     * <p>
+     * A failure means the outcome is unknown. The dispatcher does not resend the batch blindly: after a backoff it
+     * calls {@link #open()} again and skips the records the destination reports.
+     * <p>
+     * The exception is a {@link SendFailedException} when the batch was not committed because one record's send
+     * failed. A delivery that acks a record before the destination confirmed it reports the failure this way. The
+     * dispatcher then counts an attempt for that record, or parks it, aborts the batch and sends it again.
+     * <p>
      * The default completes immediately.
      */
     default Uni<Void> commit(List<OutboxRecord> batch) {
@@ -90,6 +105,24 @@ public interface OutboxDelivery {
      */
     default Uni<Void> close() {
         return Uni.createFrom().voidItem();
+    }
+
+    /**
+     * Thrown by {@link #commit} when the batch was not committed because the send of one of its records failed.
+     */
+    class SendFailedException extends RuntimeException {
+
+        private final OutboxRecord record;
+
+        public SendFailedException(OutboxRecord record, Throwable cause) {
+            super("The send of outbox record " + record.getId() + " failed", cause);
+            this.record = record;
+        }
+
+        /** The record whose send failed. It belongs to the batch passed to {@link #commit}. */
+        public OutboxRecord getRecord() {
+            return record;
+        }
     }
 
     /**

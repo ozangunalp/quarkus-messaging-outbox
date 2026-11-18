@@ -78,6 +78,8 @@ public class OutboxRelay implements Executor {
     private Cancellable restartTimer;
     /** Why the source stopped, until it is started again. Read by the health check. */
     private volatile Throwable sourceFailure;
+    /** The source was stopped because the delivery lost its access, and starts again soon. */
+    private boolean deliveryRestartPending;
     /** The active delivery, created in {@link #getPublisher()} and closed on shutdown or lost access. */
     private OutboxDelivery delivery;
 
@@ -157,7 +159,11 @@ public class OutboxRelay implements Executor {
             execute(() -> {
                 running = true;
                 delivery = createDelivery(emitter::emit);
-                dispatcher.start(delivery, listener::failed);
+                java.util.function.Function<java.util.Set<Long>, io.smallrye.mutiny.Uni<Void>> recovery = delivery
+                        .batched()
+                                ? seqs -> store.delivered(seqs, config.isKeepRetention())
+                                : null;
+                dispatcher.start(delivery, listener::failed, recovery);
                 source.start(dispatcher, listener);
             });
             emitter.onTermination(() -> execute(this::onCancel));
@@ -168,8 +174,9 @@ public class OutboxRelay implements Executor {
         if (deliveryFactory == null) {
             return new ChannelDelivery(channelSubscriber);
         }
+        // The delivery may report lost access from any thread: the relay's state only changes on its context.
         return deliveryFactory.create(new OutboxDeliveryContext(channel, channelConfig, store, this,
-                channelSubscriber, this::onDeliveryLostAccess));
+                channelSubscriber, () -> execute(this::onDeliveryLostAccess)));
     }
 
     /** A transaction that wrote a record has committed: look for it now instead of waiting for the poll timer. */
@@ -204,9 +211,28 @@ public class OutboxRelay implements Executor {
         dispatcher.dropAll();
     }
 
-    /** The delivery lost its exclusive access (e.g. a Kafka producer was fenced). */
+    /**
+     * The delivery lost its exclusive access (e.g. a Kafka producer was fenced). The source may still hold the
+     * lease, so the records it handed out are given back and the source starts again: the restart acquires the
+     * lease, which clears the claims, and claims from the oldest record. Only forgetting the records would leave
+     * their claims until they expire, while later records, which nobody claimed, went first.
+     * <p>
+     * This is not a failure: the channel is not reported down. If another relay took the channel over, the
+     * restarted source does not get the lease and waits.
+     */
     private void onDeliveryLostAccess() {
-        onLostAccess();
+        if (!running || sourceFailure != null || deliveryRestartPending) {
+            return;
+        }
+        deliveryRestartPending = true;
+        long delayMs = config.backoffInitial().toMillis();
+        log.warnf("Outbox delivery of channel '%s' lost its exclusive access, restarting the record source in %d ms",
+                channel, delayMs);
+        source.stop();
+        closeDeliveryBestEffort();
+        source.close(dispatcher.dropAll())
+                .emitOn(this)
+                .subscribe().with(v -> scheduleRestart(delayMs), e -> scheduleRestart(delayMs));
     }
 
     private void onCancel() {
@@ -229,8 +255,8 @@ public class OutboxRelay implements Executor {
      * again after a growing delay. The channel is reported down meanwhile.
      */
     private void onSourceFailed(Throwable failure) {
-        if (!running || sourceFailure != null) {
-            return;
+        if (!running || sourceFailure != null || deliveryRestartPending) {
+            return; // a restart is already on its way
         }
         sourceFailure = failure;
         long delayMs = Math.min(config.backoffMax().toMillis(),
@@ -259,6 +285,7 @@ public class OutboxRelay implements Executor {
         }
         log.infof("Outbox restarting the record source of channel '%s'", channel);
         sourceFailure = null;
+        deliveryRestartPending = false;
         source.start(dispatcher, listener);
     }
 
@@ -270,8 +297,10 @@ public class OutboxRelay implements Executor {
 
     /** Closes the delivery without waiting for it. Used on lost access and source failure. */
     private void closeDeliveryBestEffort() {
-        if (delivery != null) {
-            delivery.close().subscribe().with(
+        OutboxDelivery current = delivery;
+        delivery = null;
+        if (current != null) {
+            current.close().subscribe().with(
                     v -> {
                     },
                     e -> log.warnf(e, "Delivery close failed on channel '%s'", channel));
@@ -280,8 +309,10 @@ public class OutboxRelay implements Executor {
 
     /** Closes the delivery and runs the action when done. */
     private void closeDeliveryThen(Runnable action) {
-        if (delivery != null) {
-            delivery.close().emitOn(this).subscribe().with(
+        OutboxDelivery current = delivery;
+        delivery = null;
+        if (current != null) {
+            current.close().emitOn(this).subscribe().with(
                     v -> action.run(),
                     e -> action.run());
         } else {
