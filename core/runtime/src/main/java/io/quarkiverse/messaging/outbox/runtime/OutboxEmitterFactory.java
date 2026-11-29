@@ -25,6 +25,7 @@ import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.Config;
 import org.eclipse.microprofile.reactive.messaging.Channel;
 
+import io.quarkiverse.messaging.outbox.OptimisticRollbackHandler;
 import io.quarkiverse.messaging.outbox.OutboxEmitter;
 import io.quarkiverse.messaging.outbox.spi.OutboxDelivery;
 import io.quarkiverse.messaging.outbox.spi.OutboxMetadataConverter;
@@ -75,11 +76,16 @@ public class OutboxEmitterFactory implements EmitterFactory<OutboxEmitterImpl<Ob
     @Any
     Instance<OutboxDelivery.Factory> deliveryFactories;
 
+    @Inject
+    @Any
+    Instance<OptimisticRollbackHandler> rollbackHandlers;
+
     private static final String POLLING_SOURCE = "polling";
     private static final String CHANNEL_DELIVERY = "channel";
 
     private final Map<String, Config> channelConfigs = new ConcurrentHashMap<>();
     private final List<OutboxRelay> relays = new CopyOnWriteArrayList<>();
+    private final List<OutboxEmitterImpl<?>> emitters = new CopyOnWriteArrayList<>();
     private final Map<String, OutboxStore> stores = new ConcurrentHashMap<>();
 
     @Override
@@ -129,7 +135,29 @@ public class OutboxEmitterFactory implements EmitterFactory<OutboxEmitterImpl<Ob
                     sourceFactory, channelConfig, deliveryFactory);
             relays.add(relay);
         }
-        return new OutboxEmitterImpl<>(channelName, store, mapper, relay, converters, extractor, outboxConfig);
+        OptimisticRollbackHandler rollbackHandler = outboxConfig.isOptimistic()
+                ? resolveRollbackHandler(outboxConfig, channelName)
+                : null;
+        OutboxEmitterImpl<Object> emitter = new OutboxEmitterImpl<>(channelName, store, mapper, relay, converters,
+                extractor, outboxConfig, rollbackHandler);
+        emitters.add(emitter);
+        return emitter;
+    }
+
+    /**
+     * The handler named by {@code outbox.optimistic.rollback-handler}, a bean qualified with {@code @Identifier}, or
+     * {@code null} for the default, which logs a warning.
+     */
+    private OptimisticRollbackHandler resolveRollbackHandler(OutboxConfig config, String channelName) {
+        return config.rollbackHandler().map(id -> {
+            Instance<OptimisticRollbackHandler> selected = rollbackHandlers.select(Identifier.Literal.of(id));
+            if (selected.isUnsatisfied()) {
+                throw new IllegalStateException("Unknown outbox.optimistic.rollback-handler '" + id + "' for channel '"
+                        + channelName + "'. Declare an OptimisticRollbackHandler bean with @Identifier(\"" + id
+                        + "\").");
+            }
+            return selected.get();
+        }).orElse(null);
     }
 
     /**
@@ -171,9 +199,10 @@ public class OutboxEmitterFactory implements EmitterFactory<OutboxEmitterImpl<Ob
     }
 
     private void validateBatchedDeliveryConfig(String deliveryId, String channelName, OutboxConfig outboxConfig) {
-        if (outboxConfig.isFallback()) {
+        if (outboxConfig.isOptimistic()) {
+            // Optimistic mode sends outside the delivery, and its ordering is always none.
             throw new IllegalStateException("Delivery '" + deliveryId + "' on channel '" + channelName
-                    + "' does not support outbox.mode=fallback");
+                    + "' does not support outbox.mode=optimistic");
         }
         if ("none".equals(outboxConfig.ordering())) {
             throw new IllegalStateException("Delivery '" + deliveryId + "' on channel '" + channelName
@@ -293,6 +322,8 @@ public class OutboxEmitterFactory implements EmitterFactory<OutboxEmitterImpl<Ob
             // best effort
         }
         relays.clear();
+        emitters.forEach(OutboxEmitterImpl::close);
+        emitters.clear();
     }
 
     @Produces

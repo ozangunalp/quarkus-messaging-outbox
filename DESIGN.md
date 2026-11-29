@@ -16,7 +16,7 @@ The user documentation in `docs` describes how to use the extension.
 - **A transaction is required by default.** Without one, `send` fails, unless `require-transaction=false`.
 - **Two modes.**
   - `transactional` (the default) always stores.
-  - `fallback` sends directly and stores only on nack or timeout. It survives broker outages but can lose a message on a crash, and its ordering is always `none`.
+  - `optimistic` sends directly, and stores only what the broker has not acked when the transaction commits. Its ordering is always `none`. It replaced `fallback`, which stored on nack or timeout outside the transaction and so could lose a message on a crash; `fallback` stays as a deprecated alias.
 - **The key is a `String`.** It drives `ordering=key` and is passed to the broker as its ordering key. A typed Kafka key is preserved by the Kafka converter, not by the store.
 - **The payload type comes from the injection point.** It is captured at build time, which also registers the type for reflection in native mode.
 
@@ -46,7 +46,7 @@ The SPI, the stores, the mapper, the connectors and the record sources are separ
 - **Tracing is a cross-cutting converter.** It stores `traceparent` and restores it, so the send span links to the business request.
 - **Channel configuration is not stored.** The topic, the serializers and the connector defaults apply when the relay sends. Only explicit per-message metadata is stored.
 - **The outbox id reaches consumers as a broker header**, `outbox-id` on Kafka. It is stable across retries, so consumers can deduplicate on it.
-- **The emitter assigns the outbox id**, right after the mapper builds the record and before anything reads it: the direct send in fallback mode, the converters, the store. The application can choose it with `OutboxMetadata.withId`. Mappers used to generate it, which the SPI never said, so a custom mapper that did not left fallback sends without an id and let the store generate a different one.
+- **The emitter assigns the outbox id**, right after the mapper builds the record and before anything reads it: the direct send in optimistic mode, the converters, the store. The application can choose it with `OutboxMetadata.withId`. Mappers used to generate it, which the SPI never said, so a custom mapper that did not left direct sends without an id and let the store generate a different one.
 - **Artemis duplicate detection.** The AMQP converter always sets `_AMQ_DUPL_ID` to the outbox id, unless the application set it. The property is harmless on non-Artemis brokers and gives Artemis users dedup for free.
 
 ## Architecture
@@ -121,6 +121,16 @@ Where each piece lives
   - quarkus-reactive-transactions has no public API for "is a transaction active" or for an after-commit callback.
 - **`remove-after-insert` supports external CDC.** The record is deleted in the transaction that inserts it, so the table stays empty and the insert stays in the transaction log. This requires `relay.enabled=false`.
 
+## Optimistic mode
+
+- **The decision is taken at the last moment of the commit.** The Hibernate ORM store registers a plain JTA synchronization through the `TransactionManager`, not an interposed one: plain synchronizations run `beforeCompletion` before interposed ones, so the record is written before Hibernate flushes. The identity key makes the insert run at once in any case. The store SPI exposes this as `hookCommit`, and stores without completion callbacks return `false`.
+- **The commit waits a little.** `ack-wait` (50 ms) bounds the wait for the outcome. It trades commit latency against rows written: with a broker that acks within it, nothing is written.
+- **No outcome writes the record held, not for the relay.** The record is claimed by a holder id of the emitter, distinct from the relay's, and the claim is renewed every `lease-duration / 3`. An ack deletes the record and a nack releases it. Writing it unclaimed, as fallback did, made every slow ack a duplicate. A crash lets the claim expire, and the relay sends the record: a duplicate at worst, never a loss.
+- **Ending a hold matches only an unexpired claim of the holder.** Once a hold has expired the relay may own the record, and ending the hold must not touch it. The emitter retries a failed end at each renewal until the hold expires. Under Hibernate Reactive this covers an outcome that arrives before the caller's commit.
+- **`max-hold` caps a hold.** A connector that never acks would otherwise keep the record from the relay forever. The default, 3 minutes, sits above the Kafka producer's default delivery timeout, after which it nacks.
+- **A rollback after an ack is reported, not prevented.** The broker cannot take the message back. The `OptimisticRollbackHandler` is called once the outcome is known, on a worker thread. Only JTA tells the emitter that the transaction rolled back.
+- **Without a commit hook, `send()` waits.** With Hibernate Reactive or without a transaction, the emitter waits `ack-wait` in `send()` and decides there, on the caller's Vert.x context, where a reactive transaction lives.
+
 ## Relay
 
 - **One relay per channel, as the channel's publisher.** The connector subscribes to it like any emitter.
@@ -169,7 +179,7 @@ Where each piece lives
 
 ## Exactly-once into Kafka (experimental)
 
-- **`KafkaTransactionalDelivery`, `@Identifier("kafka-transactional")`.** Selected by `outbox.relay.delivery=kafka-transactional`. Requires `ordering=strict` or `ordering=key`; `mode=fallback` is rejected at startup.
+- **`KafkaTransactionalDelivery`, `@Identifier("kafka-transactional")`.** Selected by `outbox.relay.delivery=kafka-transactional`. Requires `ordering=strict` or `ordering=key`; `mode=optimistic` is rejected at startup.
 - **One `transactional.id` per channel**, defaulting to `${quarkus.application.name}-outbox-<channel>`. The producer epoch fences a stale holder, like the channel lease does for the polling source.
 - **The lease decides, fencing enforces.** The lease says which instance should relay the channel; fencing stops an instance that lost the lease but still runs from committing. This holds only because `open()` fences before it reads: `initTransactions()` completes, aborting a stale holder's open transaction, before the progress is read. Reading first would let the stale holder commit between the read and the fencing, and its records would be missing from the skip set.
 - **Progress on a compacted topic.** Each committed batch sends a progress record (key = `transactional.id`, value = delivered seqs encoded as version byte, first seq as a long, then gaps as varints) to a compacted topic (default: `<transactional.id>-progress`), in the same transaction. The batch size is bounded by `outbox.kafka.progress.max-bytes` (default 4000). It replaced consumer group offsets (`sendOffsetsToTransaction`), whose `ConsumerGroupMetadata` constructor is deprecated, whose metadata was limited to 4,096 bytes, and whose offsets expired with the group after `offsets.retention.minutes`.

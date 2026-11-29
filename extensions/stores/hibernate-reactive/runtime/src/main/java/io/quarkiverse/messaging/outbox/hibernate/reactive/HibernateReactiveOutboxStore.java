@@ -298,6 +298,40 @@ public class HibernateReactiveOutboxStore implements OutboxStore {
 
     @Override
     public Uni<Void> renewClaims(List<UUID> recordIds, Duration lease) {
+        return renew(recordIds, context.getRelayInstanceId(), lease);
+    }
+
+    @Override
+    public Uni<Void> renewHolds(List<UUID> recordIds, String holder, Duration hold) {
+        return renew(recordIds, holder, hold);
+    }
+
+    /**
+     * Ends a hold in a transaction of its own. Under a reactive {@code @Transactional}, the write may not be
+     * committed yet: nothing matches, and the emitter tries again later.
+     */
+    @Override
+    public Uni<Boolean> endHold(UUID recordId, String holder, boolean delivered, boolean keep) {
+        return onCtx(() -> sf.withStatelessTransaction(session -> {
+            String where = " where outboxId = :id and claimedBy = :holder and claimedUntil > :now";
+            Mutiny.MutationQuery query = delivered && !keep
+                    ? session.createMutationQuery("delete from OutboxRecordEntity" + where)
+                    : delivered
+                            ? session.createMutationQuery("update OutboxRecordEntity set status = :status,"
+                                    + " claimedBy = null, claimedUntil = null" + where)
+                                    .setParameter("status", OutboxRecord.STATUS_SENT)
+                            : session.createMutationQuery("update OutboxRecordEntity set"
+                                    + " claimedBy = null, claimedUntil = null" + where);
+            return query
+                    .setParameter("id", recordId)
+                    .setParameter("holder", holder)
+                    .setParameter("now", clock.instant())
+                    .executeUpdate()
+                    .map(matched -> matched > 0);
+        }));
+    }
+
+    private Uni<Void> renew(List<UUID> recordIds, String owner, Duration lease) {
         if (recordIds.isEmpty()) {
             return Uni.createFrom().voidItem();
         }
@@ -308,7 +342,7 @@ public class HibernateReactiveOutboxStore implements OutboxStore {
                             + " where outboxId in :ids and claimedBy = :owner")
                     .setParameter("until", claimedUntil)
                     .setParameter("ids", recordIds)
-                    .setParameter("owner", context.getRelayInstanceId())
+                    .setParameter("owner", owner)
                     .executeUpdate().replaceWithVoid();
         }));
     }
@@ -441,6 +475,8 @@ public class HibernateReactiveOutboxStore implements OutboxStore {
         e.setStatus(r.getStatus());
         e.setAttempts(r.getAttempts());
         e.setNextAttemptAt(r.getNextAttemptAt() != null ? r.getNextAttemptAt() : clock.instant());
+        e.setClaimedBy(r.getClaimedBy());
+        e.setClaimedUntil(r.getClaimedUntil());
         e.setCreatedAt(clock.instant());
         return e;
     }

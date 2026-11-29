@@ -138,18 +138,77 @@ The relay can also read the transaction log instead of polling (see <<debezium>>
 
 If the transaction rolls back, the outbox record is never visible and nothing is sent.
 
-=== Fallback mode
+[[optimistic]]
+=== Optimistic mode
 
-In fallback mode (`outbox.mode=fallback`), the emitter sends directly to the broker first. Only if the direct send is nacked or times out does it store the record in the outbox table for later delivery by the relay.
+In optimistic mode (`outbox.mode=optimistic`), `send()` sends the message to the broker at once, and the record is written only if the message may not have reached the broker by the time the transaction commits. When the broker acks in time, which is the usual case, nothing is written: the message leaves at `send()`, without waiting for the commit and the relay.
 
 [source,properties]
 ----
-mp.messaging.outgoing.customer-events.outbox.mode=fallback
+mp.messaging.outgoing.customer-events.outbox.mode=optimistic
 ----
 
-Fallback mode defaults `ordering` to `none` and `require-transaction` to `false`. An explicit ordered setting with fallback mode fails at startup.
+In a JTA transaction (Hibernate ORM), the decision is taken just before the commit. The commit waits up to `optimistic.ack-wait` (`50ms`) for the outcome of each send, then:
 
-Fallback mode provides lower latency in the happy path but weaker guarantees: a crash between a failed send and the fallback write can lose the message.
+* *Acked*: nothing is written.
+* *Nacked*: the record is written in the transaction, and the relay sends it after the commit.
+* *No outcome yet*: the record is written *held*: claimed by this instance, so the relay leaves it alone. The claim is renewed while the send is pending. When the outcome arrives, an ack deletes the record, and a nack releases it to the relay. If the outcome does not arrive within `optimistic.max-hold` (`3m`), the record is released to the relay. If the application stops, the claim expires after `lease-duration` and another instance sends the record.
+
+`send()` completes once the message is sent: `sendAndAwait()` does not wait for the broker.
+
+Without a JTA transaction, that is with Hibernate Reactive or outside any transaction, `send()` itself waits up to `ack-wait` and decides the same way. Its `Uni` completes once the broker acked, or once the record is written. With Hibernate Reactive the record joins the caller's transaction; outside one, it is written in a transaction of its own.
+
+The broker may receive a message whose transaction then rolls back: the broker cannot take it back. With a JTA transaction, the extension calls the channel's `OptimisticRollbackHandler` for each such message, once the broker acked it. The default handler logs a warning. To handle it, for example by publishing a compensating event, declare a bean and name it:
+
+[source,java]
+----
+@ApplicationScoped
+@Identifier("compensate")
+public class Compensate implements OptimisticRollbackHandler {
+
+    @Inject
+    @Channel("customer-cancellations")
+    Emitter<String> cancellations;
+
+    @Override
+    public void onRollback(OutboxRecord record, Message<?> message) {
+        cancellations.send(record.getId().toString());
+    }
+}
+----
+
+[source,properties]
+----
+mp.messaging.outgoing.customer-events.outbox.optimistic.rollback-handler=compensate
+----
+
+The handler is best effort: it runs on a worker thread, outside any transaction, and not at all if the application stops before the outcome is known. Hibernate Reactive transactions offer no completion callback, so the handler is never called there.
+
+Optimistic mode defaults `ordering` to `none` and `require-transaction` to `false`. An explicit ordered setting fails at startup: a record written after a nack is sent after later direct sends.
+
+How the modes compare:
+
+[cols="2,2,2,2"]
+|===
+| | Transactional | Optimistic, JTA | Optimistic, Hibernate Reactive or no transaction
+
+| Message sent | After the commit, by the relay | At `send()` | At `send()`
+| Extra wait | None | The commit waits up to `ack-wait` when the broker has not acked yet | `send()` waits up to `ack-wait`
+| Loss | None | None for a committed transaction | None for a committed transaction. Without a transaction, a crash while `send()` waits can lose the message.
+| Duplicates | A crash after the broker ack, before the delete | A held record sent by the relay after a crash or after `max-hold`, while the direct send got through | The same as JTA
+| Transaction rolls back | Nothing is sent | The message may already be at the broker. The rollback handler is called. | The message may already be at the broker. No handler.
+| Ordering | `strict`, `key` or `none` | `none` | `none`
+| Rows written | One per message | Only for messages not acked at the commit | Only for messages not acked within `ack-wait`
+|===
+
+Optimistic mode relies on the relay respecting claims, as the polling relay does. A relay that reads the transaction log, such as Debezium, sends a held record as soon as it is written: a late ack then produces a duplicate.
+
+==== Migrating from fallback mode
+
+`outbox.mode=fallback` is deprecated: it now runs optimistic mode, and logs a warning at startup. `outbox.fallback.timeout` is read as `optimistic.ack-wait` when that key is not set. Two things change:
+
+* In a JTA transaction, `send()` no longer waits for the broker: it completes once the message is sent, and the decision is taken at the commit.
+* A message without an outcome is written held, and the relay sends it only after a nack, `max-hold` or a crash. Fallback mode wrote it for the relay at once, so a late ack produced a duplicate.
 
 == Sending
 
@@ -351,7 +410,7 @@ The wait is bounded at 10 seconds for all channels together. If acks are still m
 
 The default store for applications with `quarkus-hibernate-orm` and JTA. The outbox record is written with the caller's `Session`, inside the caller's JTA transaction. The relay operations use a `StatelessSession` in short transactions of their own.
 
-The store requires an active transaction by default. Without one, `send` fails with `No active transaction`. Set `outbox.require-transaction=false` to let the store write in its own transaction (this is the default in fallback mode).
+The store requires an active transaction by default. Without one, `send` fails with `No active transaction`. Set `outbox.require-transaction=false` to let the store write in its own transaction (this is the default in optimistic mode).
 
 === Hibernate Reactive
 
@@ -463,11 +522,13 @@ A few columns limit what you can send:
 | Stored payload cannot be deserialized by the relay, for example after an incompatible class change | The record is parked as `FAILED` at once, and the channel moves on.
 |===
 
-=== Fallback mode limits
+=== Optimistic mode limits
 
-- A crash between the failed send and the fallback write loses the message.
-- A send that times out but later succeeds produces a duplicate.
 - Ordering is always `none`, since stored records arrive after later direct sends.
+- A message can reach the broker although its transaction rolls back. With JTA, the rollback handler is told, best effort.
+- A held record is sent by the relay after a crash or after `max-hold`. If the direct send got through, this is a duplicate with the same outbox ID.
+- Without a transaction, a crash while `send()` waits for the broker can lose the message.
+- Under Hibernate Reactive, an outcome that arrives before the commit cannot end the hold at once: the hold ends at the next renewal, every `lease-duration / 3`.
 
 [[kafka-exactly-once]]
 == Exactly-once into Kafka (experimental)
@@ -492,7 +553,7 @@ mp.messaging.incoming.customer-events-in.isolation.level=read_committed
 
 Requirements:
 
-* `ordering=strict` or `ordering=key`. The channel's lease decides which instance holds its producer. Startup fails with `ordering=none` or `mode=fallback`.
+* `ordering=strict` or `ordering=key`. The channel's lease decides which instance holds its producer. Startup fails with `ordering=none` or `mode=optimistic`.
 * Kafka transactions on the cluster, with a `transactional.id` unique to the application and channel (see the configuration below).
 
 === How it works
@@ -754,10 +815,10 @@ All keys sit under `mp.messaging.outgoing.<channel>.outbox.`.
 |===
 | Key | Default | Description
 
-| `mode` | `transactional` | `transactional` or `fallback`.
+| `mode` | `transactional` | `transactional` or `optimistic` (see <<optimistic>>). `fallback` is a deprecated alias of `optimistic`.
 | `store` | auto-detected | `hibernate-orm` or `hibernate-reactive`.
 | `persistence-unit` | default unit | Hibernate ORM store only. Persistence unit whose session writes and relays the records. It must be the unit the outbox entities belong to, set by `quarkus.messaging-outbox.persistence-unit`.
-| `require-transaction` | `true` (`false` in fallback mode) | Fail `send` when no transaction is active.
+| `require-transaction` | `true` (`false` in optimistic mode) | Fail `send` when no transaction is active.
 | `relay.enabled` | `true` | Set to `false` when another process drains the table (e.g., Debezium CDC).
 | `remove-after-insert` | `false` | Delete the record in the transaction that writes it, so the table stays empty. Only with `relay.enabled=false` and a relay that reads the transaction log, such as Debezium on Kafka Connect: nothing else can see the record. Startup fails if the relay is enabled.
 | `relay.source` | `polling` | The record source for the relay. `polling` claims from the outbox table, `debezium` reads the transaction log (see <<debezium>>). Other values name an `OutboxRecordSource.Factory` bean.
@@ -773,7 +834,10 @@ All keys sit under `mp.messaging.outgoing.<channel>.outbox.`.
 | `retention.mode` | `delete` | `delete` on delivery, or `keep` and mark as sent.
 | `retention.period` | `7d` | Age at which kept records are purged.
 | `retention.purge-interval` | `1h` | How often the relay purges sent records.
-| `fallback.timeout` | `5s` | Wait for the broker ack in fallback mode.
+| `optimistic.ack-wait` | `50ms` | Optimistic mode: how long the commit, or `send()` without a JTA transaction, waits for the broker before writing the record.
+| `optimistic.max-hold` | `3m` | Optimistic mode: how long a record stays held while its direct send has no outcome, before the relay sends it.
+| `optimistic.rollback-handler` | logs a warning | Optimistic mode: `@Identifier` of the `OptimisticRollbackHandler` bean called when the broker acked a message whose JTA transaction rolled back.
+| `fallback.timeout` | - | Deprecated: read as `optimistic.ack-wait` when that key is not set.
 | `key-extractor` | by priority | Class name of the `KeyValueExtractor` bean for key resolution.
 | `signal-delay` | `100ms` | Hibernate Reactive store only. Delay between persist and the relay signal.
 |===

@@ -16,18 +16,18 @@ import org.eclipse.microprofile.reactive.messaging.Incoming;
 import io.quarkiverse.messaging.outbox.OutboxEmitter;
 import io.smallrye.reactive.messaging.amqp.IncomingAmqpMetadata;
 
-@Path("/fallback-outbox")
+@Path("/optimistic-outbox")
 @ApplicationScoped
-public class FallbackOutboxResource {
+public class OptimisticOutboxResource {
 
     @Inject
-    @Channel("fallback-events")
+    @Channel("optimistic-events")
     OutboxEmitter<String> emitter;
 
     private final List<String> received = new CopyOnWriteArrayList<>();
     private final List<String> receivedMessageIds = new CopyOnWriteArrayList<>();
 
-    @Incoming("fallback-in")
+    @Incoming("optimistic-in")
     public void consume(String payload, IncomingAmqpMetadata amqpMeta) {
         received.add(payload);
         if (amqpMeta != null && amqpMeta.getId() != null) {

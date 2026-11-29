@@ -740,6 +740,73 @@ public class HibernateOrmStoreTest {
                 .isEmpty();
     }
 
+    // --- S25-S27: optimistic holds ---
+
+    private static final ClaimRequest CLAIM_ALL = new ClaimRequest(10, Duration.ofSeconds(30), true, Set.of());
+
+    @Test
+    void s25_aHeldRecordIsNotClaimed_andEndingTheHoldOnAnAckDeletesIt() {
+        OutboxStore store = service.createStore();
+        UUID id = service.persistHeld(store, "held", "hold-a", Instant.now().plusSeconds(30));
+
+        assertThat(store.claim(CLAIM_ALL).await().indefinitely()).isEmpty();
+
+        assertThat(store.endHold(id, "hold-a", true, false).await().indefinitely()).isTrue();
+        assertThat(service.findRecord(id)).isNull();
+        // Ending it again finds nothing.
+        assertThat(store.endHold(id, "hold-a", true, false).await().indefinitely()).isFalse();
+    }
+
+    @Test
+    void s26_endingTheHoldOnANackReleasesTheRecordToTheRelay() {
+        OutboxStore store = service.createStore();
+        UUID id = service.persistHeld(store, "held", "hold-a", Instant.now().plusSeconds(30));
+
+        assertThat(store.endHold(id, "hold-a", false, false).await().indefinitely()).isTrue();
+
+        List<OutboxRecord> claimed = store.claim(CLAIM_ALL).await().indefinitely();
+        assertThat(claimed).extracting(OutboxRecord::getId).containsExactly(id);
+    }
+
+    @Test
+    void s26b_endingTheHoldOnAnAckWithKeepMarksTheRecordSent() {
+        OutboxStore store = service.createStore();
+        UUID id = service.persistHeld(store, "held", "hold-a", Instant.now().plusSeconds(30));
+
+        assertThat(store.endHold(id, "hold-a", true, true).await().indefinitely()).isTrue();
+
+        OutboxRecordEntity entity = service.findRecord(id);
+        assertThat(entity.getStatus()).isEqualTo(OutboxRecord.STATUS_SENT);
+        assertThat(entity.getClaimedBy()).isNull();
+    }
+
+    @Test
+    void s27_anotherHolderOrAnExpiredHoldMatchesNothing() {
+        OutboxStore store = service.createStore();
+        UUID live = service.persistHeld(store, "live", "hold-a", Instant.now().plusSeconds(30));
+        UUID expired = service.persistHeld(store, "expired", "hold-a", Instant.now().minusSeconds(1));
+
+        assertThat(store.endHold(live, "hold-b", true, false).await().indefinitely()).isFalse();
+        assertThat(store.endHold(expired, "hold-a", true, false).await().indefinitely()).isFalse();
+        assertThat(service.findRecord(live)).isNotNull();
+        // The expired hold is the relay's now.
+        assertThat(store.claim(CLAIM_ALL).await().indefinitely()).extracting(OutboxRecord::getId)
+                .containsExactly(expired);
+    }
+
+    @Test
+    void s28_renewHoldsExtendsOnlyTheHoldersClaims() {
+        OutboxStore store = service.createStore();
+        Instant soon = Instant.now().plusSeconds(5);
+        UUID mine = service.persistHeld(store, "mine", "hold-a", soon);
+        UUID theirs = service.persistHeld(store, "theirs", "hold-b", soon);
+
+        store.renewHolds(List.of(mine, theirs), "hold-a", Duration.ofMinutes(5)).await().indefinitely();
+
+        assertThat(service.findRecord(mine).getClaimedUntil()).isAfter(Instant.now().plusSeconds(60));
+        assertThat(service.findRecord(theirs).getClaimedUntil()).isBefore(Instant.now().plusSeconds(60));
+    }
+
     @ApplicationScoped
     public static class TestService {
 
@@ -853,6 +920,29 @@ public class HibernateOrmStoreTest {
                     .createSelectionQuery("select attempts from OutboxRecordEntity where outboxId = :id", Integer.class)
                     .setParameter("id", outboxId)
                     .getSingleResult();
+        }
+
+        @Transactional
+        public UUID persistHeld(OutboxStore store, String payload, String holder, Instant until) {
+            OutboxRecord record = new OutboxRecord();
+            record.setId(UUID.randomUUID());
+            record.setChannel("test-channel");
+            record.setPayload(payload.getBytes());
+            record.setPayloadType("java.lang.String");
+            record.setStatus(OutboxRecord.STATUS_PENDING);
+            record.setClaimedBy(holder);
+            record.setClaimedUntil(until);
+            store.persist(record, () -> {
+            }).await().indefinitely();
+            return record.getId();
+        }
+
+        @Transactional
+        public OutboxRecordEntity findRecord(UUID outboxId) {
+            return sessionFactory.getCurrentSession()
+                    .createSelectionQuery("from OutboxRecordEntity where outboxId = :id", OutboxRecordEntity.class)
+                    .setParameter("id", outboxId)
+                    .getSingleResultOrNull();
         }
 
         @Transactional

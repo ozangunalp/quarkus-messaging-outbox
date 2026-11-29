@@ -8,8 +8,11 @@ import java.util.List;
 import java.util.UUID;
 
 import jakarta.persistence.LockModeType;
+import jakarta.transaction.RollbackException;
 import jakarta.transaction.Status;
 import jakarta.transaction.Synchronization;
+import jakarta.transaction.SystemException;
+import jakarta.transaction.TransactionManager;
 import jakarta.transaction.TransactionSynchronizationRegistry;
 
 import org.hibernate.Session;
@@ -37,6 +40,7 @@ public class HibernateOrmOutboxStore implements OutboxStore {
 
     private final SessionFactory sessionFactory;
     private final TransactionSynchronizationRegistry txRegistry;
+    private final TransactionManager transactionManager;
     private final OutboxStoreContext context;
     private final Clock clock;
     private final boolean requireTransaction;
@@ -60,8 +64,23 @@ public class HibernateOrmOutboxStore implements OutboxStore {
             Clock clock,
             boolean requireTransaction,
             boolean removeAfterInsert) {
+        this(sessionFactory, txRegistry, null, context, clock, requireTransaction, removeAfterInsert);
+    }
+
+    /**
+     * @param transactionManager registers the synchronization of optimistic mode, which must run before Hibernate
+     *        flushes the session; {@code null} disables {@link #hookCommit}
+     */
+    public HibernateOrmOutboxStore(SessionFactory sessionFactory,
+            TransactionSynchronizationRegistry txRegistry,
+            TransactionManager transactionManager,
+            OutboxStoreContext context,
+            Clock clock,
+            boolean requireTransaction,
+            boolean removeAfterInsert) {
         this.sessionFactory = sessionFactory;
         this.txRegistry = txRegistry;
+        this.transactionManager = transactionManager;
         this.context = context;
         this.clock = clock;
         this.requireTransaction = requireTransaction;
@@ -86,7 +105,8 @@ public class HibernateOrmOutboxStore implements OutboxStore {
                 persistInOwnTransaction(record, afterCommit);
                 return null;
             });
-            // The fallback write can be triggered from a connector's event loop, where JDBC must not run.
+            // An optimistic write can follow an outcome that arrives on a connector's event loop, where JDBC
+            // must not run.
             return BlockingOperationControl.isBlockingAllowed()
                     ? own
                     : own.runSubscriptionOn(Infrastructure.getDefaultWorkerPool());
@@ -94,17 +114,7 @@ public class HibernateOrmOutboxStore implements OutboxStore {
     }
 
     private void persistInCallerTransaction(OutboxRecord record, Runnable afterCommit) {
-        OutboxRecordEntity entity = toEntity(record);
-        Session session = sessionFactory.getCurrentSession();
-        session.persist(entity);
-
-        record.setSeq(entity.getSeq());
-        if (removeAfterInsert) {
-            // The identity key makes persist() run the INSERT now; the DELETE follows at flush. Both reach the
-            // transaction log. Were the insert only queued, Hibernate could cancel the pair and write nothing.
-            session.remove(entity);
-        }
-
+        writeInCallerTransaction(record);
         txRegistry.registerInterposedSynchronization(new Synchronization() {
             @Override
             public void beforeCompletion() {
@@ -117,6 +127,99 @@ public class HibernateOrmOutboxStore implements OutboxStore {
                 }
             }
         });
+    }
+
+    private void writeInCallerTransaction(OutboxRecord record) {
+        OutboxRecordEntity entity = toEntity(record);
+        Session session = sessionFactory.getCurrentSession();
+        session.persist(entity);
+
+        record.setSeq(entity.getSeq());
+        if (removeAfterInsert) {
+            // The identity key makes persist() run the INSERT now; the DELETE follows at flush. Both reach the
+            // transaction log. Were the insert only queued, Hibernate could cancel the pair and write nothing.
+            session.remove(entity);
+        }
+    }
+
+    /**
+     * Registers a plain synchronization with the transaction manager, not an interposed one through the registry.
+     * Plain synchronizations run their {@code beforeCompletion} before interposed ones, and Hibernate flushes the
+     * session in an interposed one: a record written here is flushed with the rest of the transaction. The
+     * identity key makes {@code persist()} run the INSERT at once anyway.
+     */
+    @Override
+    public boolean hookCommit(CommitHook hook) {
+        if (transactionManager == null) {
+            return false;
+        }
+        int status = txRegistry.getTransactionStatus();
+        if (status == Status.STATUS_NO_TRANSACTION) {
+            if (requireTransaction) {
+                throw new IllegalStateException("No active transaction. OutboxEmitter.send() requires a transaction"
+                        + " on channel '" + context.getChannel() + "'");
+            }
+            return false;
+        }
+        if (status != Status.STATUS_ACTIVE) {
+            throw new IllegalStateException("The transaction is not active (status " + status
+                    + "): OutboxEmitter.send() cannot send on channel '" + context.getChannel() + "'");
+        }
+        try {
+            transactionManager.getTransaction().registerSynchronization(new Synchronization() {
+                @Override
+                public void beforeCompletion() {
+                    OutboxRecord record = hook.beforeCommit();
+                    if (record != null) {
+                        writeInCallerTransaction(record);
+                    }
+                }
+
+                @Override
+                public void afterCompletion(int status) {
+                    hook.afterCompletion(status == Status.STATUS_COMMITTED);
+                }
+            });
+        } catch (RollbackException | SystemException e) {
+            throw new IllegalStateException(
+                    "Cannot hook into the transaction on channel '" + context.getChannel() + "'", e);
+        }
+        return true;
+    }
+
+    @Override
+    public Uni<Void> renewHolds(List<UUID> recordIds, String holder, Duration hold) {
+        return renew(recordIds, holder, hold);
+    }
+
+    @Override
+    public Uni<Boolean> endHold(UUID recordId, String holder, boolean delivered, boolean keep) {
+        return Uni.createFrom().item(() -> {
+            try (StatelessSession session = sessionFactory.openStatelessSession()) {
+                Transaction tx = session.beginTransaction();
+                try {
+                    String where = " where outboxId = :id and claimedBy = :holder and claimedUntil > :now";
+                    var query = delivered && !keep
+                            ? session.createMutationQuery("delete from OutboxRecordEntity" + where)
+                            : delivered
+                                    ? session.createMutationQuery("update OutboxRecordEntity set status = :status,"
+                                            + " claimedBy = null, claimedUntil = null" + where)
+                                            .setParameter("status", OutboxRecord.STATUS_SENT)
+                                    : session.createMutationQuery("update OutboxRecordEntity set"
+                                            + " claimedBy = null, claimedUntil = null" + where);
+                    int matched = query
+                            .setParameter("id", recordId)
+                            .setParameter("holder", holder)
+                            .setParameter("now", clock.instant())
+                            .execute();
+                    tx.commit();
+                    return matched > 0;
+                } catch (Exception e) {
+                    tx.rollback();
+                    throw e;
+                }
+            }
+        }).runSubscriptionOn(Infrastructure.getDefaultWorkerPool());
     }
 
     private void persistInOwnTransaction(OutboxRecord record, Runnable afterCommit) {
@@ -308,8 +411,6 @@ public class HibernateOrmOutboxStore implements OutboxStore {
                     for (OutboxRecord record : records) {
                         OutboxRecordEntity entity = findRecord(session, record.getId());
                         if (entity == null) {
-                            // Already delivered and deleted: there is no claim left to release. Failing here would
-                            // roll back the release of the other records, which would wait for their claims to expire.
                             continue;
                         }
                         entity.setClaimedBy(null);
@@ -328,6 +429,10 @@ public class HibernateOrmOutboxStore implements OutboxStore {
 
     @Override
     public Uni<Void> renewClaims(List<UUID> recordIds, Duration lease) {
+        return renew(recordIds, context.getRelayInstanceId(), lease);
+    }
+
+    private Uni<Void> renew(List<UUID> recordIds, String owner, Duration lease) {
         if (recordIds.isEmpty()) {
             return Uni.createFrom().voidItem();
         }
@@ -341,7 +446,7 @@ public class HibernateOrmOutboxStore implements OutboxStore {
                                     + " where outboxId in :ids and claimedBy = :owner")
                             .setParameter("until", claimedUntil)
                             .setParameter("ids", recordIds)
-                            .setParameter("owner", context.getRelayInstanceId())
+                            .setParameter("owner", owner)
                             .execute();
                     tx.commit();
                     return null;
@@ -523,6 +628,8 @@ public class HibernateOrmOutboxStore implements OutboxStore {
         entity.setStatus(record.getStatus());
         entity.setAttempts(record.getAttempts());
         entity.setNextAttemptAt(record.getNextAttemptAt() != null ? record.getNextAttemptAt() : clock.instant());
+        entity.setClaimedBy(record.getClaimedBy());
+        entity.setClaimedUntil(record.getClaimedUntil());
         entity.setCreatedAt(clock.instant());
         return entity;
     }

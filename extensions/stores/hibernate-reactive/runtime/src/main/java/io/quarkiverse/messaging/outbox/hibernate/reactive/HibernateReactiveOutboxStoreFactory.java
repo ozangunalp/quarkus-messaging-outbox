@@ -36,14 +36,12 @@ public class HibernateReactiveOutboxStoreFactory implements OutboxStore.Factory 
         Duration signalDelay = Optional.ofNullable(context.getChannelConfig())
                 .flatMap(cfg -> cfg.getOptionalValue("outbox.signal-delay", Duration.class))
                 .orElse(Duration.ofMillis(100));
-        // Same rule as the Hibernate ORM store: a transaction is required, except in fallback mode, where the
-        // record is written after a failed broker send and usually outside any transaction.
-        boolean isFallback = Optional.ofNullable(context.getChannelConfig())
-                .flatMap(cfg -> cfg.getOptionalValue("outbox.mode", String.class))
-                .map("fallback"::equals).orElse(false);
+        // Same rule as the Hibernate ORM store: a transaction is required, except in optimistic mode, which sends
+        // first and writes only when needed.
+        boolean optimistic = OutboxConfig.MODE_OPTIMISTIC.equals(OutboxConfig.mode(context.getChannelConfig()));
         boolean requireTx = Optional.ofNullable(context.getChannelConfig())
                 .flatMap(cfg -> cfg.getOptionalValue("outbox.require-transaction", Boolean.class))
-                .orElse(!isFallback);
+                .orElse(!optimistic);
         // The CDI session resolves to the session of the current reactive @Transactional transaction.
         return new HibernateReactiveOutboxStore(sessionFactory, session.isResolvable() ? session::get : null,
                 context, Clock.systemUTC(), signalDelay, vertx, requireTx,

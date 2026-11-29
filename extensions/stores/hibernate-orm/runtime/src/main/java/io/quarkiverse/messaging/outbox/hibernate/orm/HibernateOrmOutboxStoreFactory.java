@@ -8,6 +8,7 @@ import jakarta.enterprise.inject.Any;
 import jakarta.enterprise.inject.Default;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
+import jakarta.transaction.TransactionManager;
 import jakarta.transaction.TransactionSynchronizationRegistry;
 
 import org.hibernate.SessionFactory;
@@ -30,6 +31,9 @@ public class HibernateOrmOutboxStoreFactory implements OutboxStore.Factory {
     @Inject
     Instance<TransactionSynchronizationRegistry> txRegistryInstance;
 
+    @Inject
+    Instance<TransactionManager> transactionManagers;
+
     @Override
     public OutboxStore create(OutboxStoreContext context) {
         String puName = Optional.ofNullable(context.getChannelConfig())
@@ -49,18 +53,19 @@ public class HibernateOrmOutboxStoreFactory implements OutboxStore.Factory {
             sf = sessionFactories.get();
         }
 
-        boolean isFallback = Optional.ofNullable(context.getChannelConfig())
-                .flatMap(cfg -> cfg.getOptionalValue("outbox.mode", String.class))
-                .map("fallback"::equals).orElse(false);
+        // Optimistic mode sends first and writes only when needed: a transaction is optional.
+        boolean optimistic = OutboxConfig.MODE_OPTIMISTIC.equals(OutboxConfig.mode(context.getChannelConfig()));
         boolean requireTx = Optional.ofNullable(context.getChannelConfig())
                 .flatMap(cfg -> cfg.getOptionalValue("outbox.require-transaction", Boolean.class))
-                .orElse(!isFallback);
+                .orElse(!optimistic);
 
         if (txRegistryInstance.isUnsatisfied()) {
             throw new IllegalStateException(
                     "TransactionSynchronizationRegistry not available. The Hibernate ORM outbox store requires JTA (quarkus-narayana-jta).");
         }
-        return new HibernateOrmOutboxStore(sf, txRegistryInstance.get(), context, Clock.systemUTC(), requireTx,
+        return new HibernateOrmOutboxStore(sf, txRegistryInstance.get(),
+                transactionManagers.isResolvable() ? transactionManagers.get() : null, context, Clock.systemUTC(),
+                requireTx,
                 OutboxConfig.removeAfterInsert(context.getChannelConfig()));
     }
 }

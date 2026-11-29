@@ -9,7 +9,7 @@ A Quarkus extension that implements the [transactional outbox pattern](https://m
 - **Drop-in replacement for `MutinyEmitter`** with connector metadata round-trip for Kafka, AMQP and RabbitMQ
 - **Atomic messaging**: no message for a rolled-back transaction, no lost message for a committed one
 - **Relay ordering**: `strict` sends one record at a time in sequence order, `key` orders per key with keys in parallel, `none` sends all in parallel
-- **Fallback mode**: send directly, store to outbox only on failure
+- **Optimistic mode**: send directly, and store to the outbox only what the broker has not acked when the transaction commits
 - **Hibernate ORM and Hibernate Reactive** stores, any database Hibernate supports
 - **Multi-instance safe**: lease-based coordination for ordered channels, skip-locked claims for parallel channels
 - **Outbox ID on every message** for consumer-side deduplication (`outbox-id` Kafka header, AMQP/RabbitMQ message id)
@@ -92,7 +92,7 @@ Channel-level keys sit under `mp.messaging.outgoing.<channel>.outbox.`:
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `mode` | `transactional` | `transactional` or `fallback` |
+| `mode` | `transactional` | `transactional` or `optimistic` (`fallback` is a deprecated alias) |
 | `ordering` | `strict` | `strict`, `key`, or `none` |
 | `relay.enabled` | `true` | `false` for external CDC relay |
 | `relay.source` | `polling` | `polling` or `debezium` |
