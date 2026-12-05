@@ -92,7 +92,7 @@ The delivery has a lifecycle — open() before the first send (returns seqs the 
 
 3. **KafkaTransactionalDelivery (@Identifier("kafka-transactional")).** It builds its own KafkaProducer with transactional.id, sends records inside a Kafka transaction, and commits the batch together with a progress record on a compacted topic (key = transactional id, value = the delivered seqs: a version byte, the first seq as a long, then the gaps as varints). On open(), it reads the latest progress record to build the skip set. On abort(), it recreates the producer to start clean. The SequentialExecutor ensures lifecycle ops (open/commit/abort/close) run one at a time on a worker thread, while sends run on the relay context.
 
-4. **Outbox ID assignment + Artemis dedup.** The emitter now assigns the outbox ID (instead of the mapper), and OutboxMetadata.withId() lets applications choose it. The AMQP converter optionally sets _AMQ_DUPL_ID for Artemis duplicate detection.
+4. **Outbox ID assignment + Artemis dedup.** The emitter now assigns the outbox ID (instead of the mapper), and OutboxMetadata.withId() lets applications choose it. The AMQP converter always sets _AMQ_DUPL_ID for Artemis duplicate detection, unless the application set it.
 
 Where each piece lives
 

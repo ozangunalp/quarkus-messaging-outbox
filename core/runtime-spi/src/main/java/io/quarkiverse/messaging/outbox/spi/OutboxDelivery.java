@@ -100,7 +100,8 @@ public interface OutboxDelivery {
     }
 
     /**
-     * Closes this delivery. Called on shutdown or when the relay loses access to the channel.
+     * Closes this delivery. Called on shutdown or when the relay loses access to the channel. The same delivery
+     * may be opened again after a close, and closed more than once: a close must be idempotent.
      * The default completes immediately.
      */
     default Uni<Void> close() {

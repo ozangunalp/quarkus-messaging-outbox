@@ -229,6 +229,42 @@ class DebeziumRecordSourceTest {
         await().atMost(Duration.ofSeconds(2)).until(() -> sink.accepted.size() == 2);
     }
 
+    @Test
+    void aRecordSettledFromOneBatchIsNotSentAgainWhenALaterBatchRepeatsIt() {
+        // The snapshot and the streaming phase can both read an insert made while the snapshot ran.
+        UUID id = UUID.randomUUID();
+        CompletableFuture<Void> snapshot = engine.send(insert("a", null, id));
+        await().until(() -> sink.accepted.size() == 1);
+        delivered(sink.accepted.get(0));
+        await().untilAsserted(() -> assertThat(snapshot).isCompleted());
+
+        CompletableFuture<Void> streaming = engine.send(insert("a", null, id), insert("b", null));
+        await().until(() -> sink.accepted.size() == 2);
+        assertThat(payloads(sink.accepted)).containsExactly("a", "b");
+
+        // The repeated record counts as settled: the batch waits only for the new one.
+        assertThat(streaming).isNotDone();
+        delivered(sink.accepted.get(1));
+        await().untilAsserted(() -> assertThat(streaming).isCompleted());
+        await().during(Duration.ofMillis(200)).atMost(Duration.ofSeconds(1))
+                .until(() -> sink.accepted.size() == 2);
+    }
+
+    @Test
+    void aBatchOfOnlyRepeatedRecordsCompletesWithoutSendingAnything() {
+        UUID id = UUID.randomUUID();
+        CompletableFuture<Void> snapshot = engine.send(insert("a", null, id));
+        await().until(() -> sink.accepted.size() == 1);
+        delivered(sink.accepted.get(0));
+        await().untilAsserted(() -> assertThat(snapshot).isCompleted());
+
+        CompletableFuture<Void> repeat = engine.send(insert("a", null, id));
+
+        await().untilAsserted(() -> assertThat(repeat).isCompleted());
+        assertThat(sink.accepted).hasSize(1);
+        assertThat(store.deleted).hasSize(1);
+    }
+
     // --- Helpers ---
 
     /** Reports the outcome on the relay's context, and waits for it here: the source completes it on the context. */
@@ -253,8 +289,12 @@ class DebeziumRecordSourceTest {
     }
 
     private static String insert(String payload, String key) {
+        return insert(payload, key, UUID.randomUUID());
+    }
+
+    private static String insert(String payload, String key, UUID outboxId) {
         JsonObject row = ChangeEventDecoderTest.row("orders", 0)
-                .put("outbox_id", UUID.randomUUID().toString())
+                .put("outbox_id", outboxId.toString())
                 .put("msg_key", key)
                 .put("payload", Base64.getEncoder().encodeToString(payload.getBytes()));
         return ChangeEventDecoderTest.event("c", null, row);

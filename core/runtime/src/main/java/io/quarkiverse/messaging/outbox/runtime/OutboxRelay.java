@@ -80,7 +80,10 @@ public class OutboxRelay implements Executor {
     private volatile Throwable sourceFailure;
     /** The source was stopped because the delivery lost its access, and starts again soon. */
     private boolean deliveryRestartPending;
-    /** The active delivery, created in {@link #getPublisher()} and closed on shutdown or lost access. */
+    /**
+     * The delivery, created in {@link #getPublisher()}. Closed on shutdown and on lost access, after which the
+     * dispatcher may open it again: it is never replaced.
+     */
     private OutboxDelivery delivery;
 
     /** A relay that polls the outbox table, with the default channel delivery. */
@@ -295,10 +298,12 @@ public class OutboxRelay implements Executor {
                 .subscribe().with(v -> done.complete(null), e -> done.complete(null));
     }
 
-    /** Closes the delivery without waiting for it. Used on lost access and source failure. */
+    /**
+     * Closes the delivery without waiting for it. Used on lost access and source failure. The reference is kept: the
+     * dispatcher opens the same delivery again after the restart, and the next close must reach it.
+     */
     private void closeDeliveryBestEffort() {
         OutboxDelivery current = delivery;
-        delivery = null;
         if (current != null) {
             current.close().subscribe().with(
                     v -> {
@@ -307,10 +312,9 @@ public class OutboxRelay implements Executor {
         }
     }
 
-    /** Closes the delivery and runs the action when done. */
+    /** Closes the delivery and runs the action when done. The reference is kept, as above. */
     private void closeDeliveryThen(Runnable action) {
         OutboxDelivery current = delivery;
-        delivery = null;
         if (current != null) {
             current.close().emitOn(this).subscribe().with(
                     v -> action.run(),
