@@ -6,14 +6,17 @@ import static org.awaitility.Awaitility.await;
 
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.microprofile.reactive.messaging.Message;
 import org.junit.jupiter.api.AfterEach;
@@ -23,6 +26,7 @@ import io.quarkiverse.messaging.outbox.OutboxMetadata;
 import io.quarkiverse.messaging.outbox.runtime.OutboxConfig;
 import io.quarkiverse.messaging.outbox.runtime.OutboxEmitterImpl;
 import io.quarkiverse.messaging.outbox.spi.ClaimRequest;
+import io.quarkiverse.messaging.outbox.spi.HoldingStore;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecord;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecordMapper;
 import io.quarkiverse.messaging.outbox.spi.OutboxStats;
@@ -125,7 +129,7 @@ class OptimisticEmitterTest {
         store.commit();
 
         OutboxRecord record = store.only();
-        assertThat(record.getClaimedBy()).startsWith("hold-");
+        assertThat(record.getClaimedBy()).startsWith(HoldingStore.HOLDER_PREFIX);
         assertThat(record.getClaimedUntil()).isAfter(Instant.now());
 
         sent.get(0).ack();
@@ -136,7 +140,7 @@ class OptimisticEmitterTest {
     void noOutcomeAtTheCommit_thenANackReleasesTheRecordToTheRelay() {
         jtaEmitter().sendAndAwait("a");
         store.commit();
-        assertThat(store.only().getClaimedBy()).startsWith("hold-");
+        assertThat(store.only().getClaimedBy()).startsWith(HoldingStore.HOLDER_PREFIX);
 
         sent.get(0).nack(new RuntimeException("late failure"));
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(store.only().getClaimedBy()).isNull());
@@ -155,7 +159,7 @@ class OptimisticEmitterTest {
     void noOutcomeWithinMaxHoldReleasesTheRecordToTheRelay() {
         emitter(true, SHORT_WAIT, Duration.ofMillis(300), true).sendAndAwait("a");
         store.commit();
-        assertThat(store.only().getClaimedBy()).startsWith("hold-");
+        assertThat(store.only().getClaimedBy()).startsWith(HoldingStore.HOLDER_PREFIX);
 
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(store.only().getClaimedBy()).isNull());
         // A late ack no longer touches the record: the relay owns it.
@@ -238,7 +242,7 @@ class OptimisticEmitterTest {
     void withoutAHook_noOutcomeWritesTheRecordHeld_andAnAckDeletesIt() {
         emitter(false, SHORT_WAIT, Duration.ofMinutes(3), true).sendAndAwait("a");
 
-        assertThat(store.only().getClaimedBy()).startsWith("hold-");
+        assertThat(store.only().getClaimedBy()).startsWith(HoldingStore.HOLDER_PREFIX);
         sent.get(0).ack();
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(store.records).isEmpty());
     }
@@ -256,6 +260,18 @@ class OptimisticEmitterTest {
         store.invisible.set(false);
         // Retried at the next renewal, a third of the 3 s hold.
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(store.records).isEmpty());
+    }
+
+    @Test
+    void aStoreThatCannotHoldRecordsIsRefused() {
+        OutboxConfig config = new OutboxConfig(null, null, 100, -1, Duration.ofSeconds(1), Duration.ofMinutes(1),
+                Duration.ofSeconds(5), Duration.ofSeconds(30), "none", "delete", 1024, false,
+                Duration.ofDays(7), Duration.ofHours(1), "optimistic", SHORT_WAIT, Duration.ofMinutes(3), null);
+
+        assertThatThrownBy(() -> new OutboxEmitterImpl<String>("orders",
+                new InMemoryOutboxStore(Clock.systemUTC(), "relay"), new StringMapper(), null, List.of(), null, config))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(HoldingStore.class.getName());
     }
 
     @Test
@@ -285,9 +301,11 @@ class OptimisticEmitterTest {
     }
 
     /** A store whose commit hooks run when the test commits or rolls back. */
-    static class TxStore implements OutboxStore {
+    static class TxStore implements OutboxStore, HoldingStore {
 
-        final Map<UUID, OutboxRecord> records = new ConcurrentHashMap<>();
+        /** By seq, which the store assigns at insert, like the identity column. */
+        final Map<Long, OutboxRecord> records = new ConcurrentHashMap<>();
+        private final AtomicLong nextSeq = new AtomicLong(1);
         final List<CommitHook> hooks = new CopyOnWriteArrayList<>();
         final AtomicBoolean inactive = new AtomicBoolean();
         /** Writes stay invisible to endHold, like an uncommitted transaction. */
@@ -314,7 +332,7 @@ class OptimisticEmitterTest {
             for (CommitHook hook : hooks) {
                 OutboxRecord record = hook.beforeCommit();
                 if (record != null) {
-                    records.put(record.getId(), record);
+                    insert(record);
                 }
             }
             beforeAfterCompletion.run();
@@ -341,16 +359,21 @@ class OptimisticEmitterTest {
 
         @Override
         public Uni<Void> persist(OutboxRecord record, Runnable afterCommit) {
-            records.put(record.getId(), record);
+            insert(record);
             afterCommit.run();
             return Uni.createFrom().voidItem();
         }
 
+        private void insert(OutboxRecord record) {
+            record.setSeq(nextSeq.getAndIncrement());
+            records.put(record.getSeq(), record);
+        }
+
         @Override
-        public Uni<Void> renewHolds(List<UUID> recordIds, String holder, Duration hold) {
+        public Uni<Void> renewHolds(Collection<Long> seqs, String holder, Duration hold) {
             Instant until = Instant.now().plus(hold);
-            for (UUID id : recordIds) {
-                OutboxRecord r = records.get(id);
+            for (Long seq : seqs) {
+                OutboxRecord r = records.get(seq);
                 if (r != null && holder.equals(r.getClaimedBy())) {
                     r.setClaimedUntil(until);
                 }
@@ -359,14 +382,14 @@ class OptimisticEmitterTest {
         }
 
         @Override
-        public synchronized Uni<Boolean> endHold(UUID recordId, String holder, boolean delivered, boolean keep) {
-            OutboxRecord r = invisible.get() ? null : records.get(recordId);
+        public synchronized Uni<Boolean> endHold(long seq, String holder, boolean delivered, boolean keep) {
+            OutboxRecord r = invisible.get() ? null : records.get(seq);
             if (r == null || !holder.equals(r.getClaimedBy()) || !r.getClaimedUntil().isAfter(Instant.now())) {
                 endHoldMisses++;
                 return Uni.createFrom().item(false);
             }
             if (delivered && !keep) {
-                records.remove(recordId);
+                records.remove(seq);
             } else {
                 if (delivered) {
                     r.setStatus(OutboxRecord.STATUS_SENT);

@@ -23,7 +23,8 @@ public interface OutboxStore {
      * is delivered.
      * <p>
      * A record that carries {@code claimedBy} and {@code claimedUntil} is written claimed: the relay skips it until
-     * the claim expires. Optimistic mode writes records this way to hold them while the direct send is pending.
+     * the claim expires. Optimistic mode writes records this way to hold them while the direct send is pending (see
+     * {@link HoldingStore}). The store sets the record's {@code seq} once the record is inserted.
      */
     Uni<Void> persist(OutboxRecord record, Runnable afterCommit);
 
@@ -68,7 +69,8 @@ public interface OutboxStore {
      * <p>
      * With {@code acquire}, the caller does not hold the lease yet. If it obtains it, the same transaction clears
      * the claims on the channel's pending records: records claimed by a previous holder, or by the caller before it
-     * lost the lease, are then claimed again in order instead of being skipped until their claims expire.
+     * lost the lease, are then claimed again in order instead of being skipped until their claims expire. Holds
+     * ({@link HoldingStore#HOLDER_PREFIX}) are not claims of a relay, and are left alone.
      *
      * @return whether the caller holds the lease
      */
@@ -84,59 +86,6 @@ public interface OutboxStore {
 
     /** Deletes sent records older than {@code sentBefore}. Returns the number deleted. */
     Uni<Integer> purge(Instant sentBefore);
-
-    /**
-     * Optimistic mode: hooks into the caller's transaction, so the emitter can decide at the last moment before
-     * the commit whether the record must be written. {@link CommitHook#beforeCommit()} runs on the transaction's
-     * thread just before it commits; the record it returns, if any, is written in that transaction.
-     * {@link CommitHook#afterCompletion(boolean)} runs once the transaction has completed.
-     * <p>
-     * Returns {@code false} when there is no transaction to hook into and the store accepts writes outside one:
-     * the emitter then writes the record, if needed, through {@link #persist}. Throws when a transaction is
-     * required but there is none, or when the transaction is no longer active. Stores whose transactions offer
-     * no completion callbacks, such as Hibernate Reactive, keep the default, which returns {@code false}.
-     */
-    default boolean hookCommit(CommitHook hook) {
-        return false;
-    }
-
-    /**
-     * Extends the holds on records written claimed by {@code holder}, while their direct sends are pending.
-     * Records no longer claimed by {@code holder} are left alone.
-     */
-    default Uni<Void> renewHolds(List<UUID> recordIds, String holder, Duration hold) {
-        return Uni.createFrom().failure(new UnsupportedOperationException(
-                getClass().getName() + " does not support optimistic mode"));
-    }
-
-    /**
-     * Ends the hold on a record written claimed by {@code holder}, once its direct send has an outcome. When
-     * {@code delivered}, the record is deleted, or marked {@code SENT} with {@code keep}. Otherwise its claim is
-     * cleared, and the relay sends it.
-     * <p>
-     * Matches only a record still claimed by {@code holder}, with an unexpired claim: once the hold has expired the
-     * relay owns the record, and the record is left alone.
-     *
-     * @return whether a record matched
-     */
-    default Uni<Boolean> endHold(UUID recordId, String holder, boolean delivered, boolean keep) {
-        return Uni.createFrom().failure(new UnsupportedOperationException(
-                getClass().getName() + " does not support optimistic mode"));
-    }
-
-    /** Callbacks around the caller's transaction, for {@link #hookCommit}. */
-    interface CommitHook {
-
-        /**
-         * Runs on the transaction's thread just before it commits, and may block for a short time. Returns the
-         * record to write in the transaction, or {@code null} to write nothing. A failure rolls the transaction
-         * back.
-         */
-        OutboxRecord beforeCommit();
-
-        /** Runs once the transaction has completed, on any thread. Must not block. */
-        void afterCompletion(boolean committed);
-    }
 
     /** Creates the store for one channel. Implementations are CDI beans qualified with {@code @Identifier}. */
     interface Factory {

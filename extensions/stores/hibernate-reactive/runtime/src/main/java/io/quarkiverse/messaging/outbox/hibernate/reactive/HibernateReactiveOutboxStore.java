@@ -13,6 +13,7 @@ import org.hibernate.LockMode;
 import org.hibernate.reactive.mutiny.Mutiny;
 
 import io.quarkiverse.messaging.outbox.spi.ClaimRequest;
+import io.quarkiverse.messaging.outbox.spi.HoldingStore;
 import io.quarkiverse.messaging.outbox.spi.LeaseLostException;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecord;
 import io.quarkiverse.messaging.outbox.spi.OutboxStats;
@@ -28,7 +29,7 @@ import io.smallrye.mutiny.Uni;
 import io.vertx.core.Context;
 import io.vertx.core.Vertx;
 
-public class HibernateReactiveOutboxStore implements OutboxStore {
+public class HibernateReactiveOutboxStore implements OutboxStore, HoldingStore {
 
     private final Mutiny.SessionFactory sf;
     private final Supplier<Mutiny.Session> transactionalSession;
@@ -298,40 +299,6 @@ public class HibernateReactiveOutboxStore implements OutboxStore {
 
     @Override
     public Uni<Void> renewClaims(List<UUID> recordIds, Duration lease) {
-        return renew(recordIds, context.getRelayInstanceId(), lease);
-    }
-
-    @Override
-    public Uni<Void> renewHolds(List<UUID> recordIds, String holder, Duration hold) {
-        return renew(recordIds, holder, hold);
-    }
-
-    /**
-     * Ends a hold in a transaction of its own. Under a reactive {@code @Transactional}, the write may not be
-     * committed yet: nothing matches, and the emitter tries again later.
-     */
-    @Override
-    public Uni<Boolean> endHold(UUID recordId, String holder, boolean delivered, boolean keep) {
-        return onCtx(() -> sf.withStatelessTransaction(session -> {
-            String where = " where outboxId = :id and claimedBy = :holder and claimedUntil > :now";
-            Mutiny.MutationQuery query = delivered && !keep
-                    ? session.createMutationQuery("delete from OutboxRecordEntity" + where)
-                    : delivered
-                            ? session.createMutationQuery("update OutboxRecordEntity set status = :status,"
-                                    + " claimedBy = null, claimedUntil = null" + where)
-                                    .setParameter("status", OutboxRecord.STATUS_SENT)
-                            : session.createMutationQuery("update OutboxRecordEntity set"
-                                    + " claimedBy = null, claimedUntil = null" + where);
-            return query
-                    .setParameter("id", recordId)
-                    .setParameter("holder", holder)
-                    .setParameter("now", clock.instant())
-                    .executeUpdate()
-                    .map(matched -> matched > 0);
-        }));
-    }
-
-    private Uni<Void> renew(List<UUID> recordIds, String owner, Duration lease) {
         if (recordIds.isEmpty()) {
             return Uni.createFrom().voidItem();
         }
@@ -342,6 +309,52 @@ public class HibernateReactiveOutboxStore implements OutboxStore {
                             + " where outboxId in :ids and claimedBy = :owner")
                     .setParameter("until", claimedUntil)
                     .setParameter("ids", recordIds)
+                    .setParameter("owner", context.getRelayInstanceId())
+                    .executeUpdate().replaceWithVoid();
+        }));
+    }
+
+    @Override
+    public Uni<Void> renewHolds(Collection<Long> seqs, String holder, Duration hold) {
+        return renewBySeq(seqs, holder, hold);
+    }
+
+    /**
+     * Ends a hold in a transaction of its own. Under a reactive {@code @Transactional}, the write may not be
+     * committed yet: nothing matches, and the emitter tries again later.
+     */
+    @Override
+    public Uni<Boolean> endHold(long seq, String holder, boolean delivered, boolean keep) {
+        return onCtx(() -> sf.withStatelessTransaction(session -> {
+            String where = " where seq = :seq and claimedBy = :holder and claimedUntil > :now";
+            Mutiny.MutationQuery query = delivered && !keep
+                    ? session.createMutationQuery("delete from OutboxRecordEntity" + where)
+                    : delivered
+                            ? session.createMutationQuery("update OutboxRecordEntity set status = :status,"
+                                    + " claimedBy = null, claimedUntil = null" + where)
+                                    .setParameter("status", OutboxRecord.STATUS_SENT)
+                            : session.createMutationQuery("update OutboxRecordEntity set"
+                                    + " claimedBy = null, claimedUntil = null" + where);
+            return query
+                    .setParameter("seq", seq)
+                    .setParameter("holder", holder)
+                    .setParameter("now", clock.instant())
+                    .executeUpdate()
+                    .map(matched -> matched > 0);
+        }));
+    }
+
+    private Uni<Void> renewBySeq(Collection<Long> seqs, String owner, Duration lease) {
+        if (seqs.isEmpty()) {
+            return Uni.createFrom().voidItem();
+        }
+        return onCtx(() -> sf.withStatelessTransaction(session -> {
+            Instant claimedUntil = clock.instant().plus(lease);
+            return session.createMutationQuery(
+                    "update OutboxRecordEntity set claimedUntil = :until"
+                            + " where seq in :seqs and claimedBy = :owner")
+                    .setParameter("until", claimedUntil)
+                    .setParameter("seqs", seqs)
                     .setParameter("owner", owner)
                     .executeUpdate().replaceWithVoid();
         }));
@@ -441,7 +454,10 @@ public class HibernateReactiveOutboxStore implements OutboxStore {
     private Uni<Void> clearClaims(Mutiny.StatelessSession session) {
         return session.createMutationQuery(
                 "update OutboxRecordEntity set claimedBy = null, claimedUntil = null"
-                        + " where channel = :channel and status = :status and claimedBy is not null")
+                        + " where channel = :channel and status = :status and claimedBy is not null"
+                        // Holds belong to an optimistic emitter, not to a relay.
+                        + " and claimedBy not like :holds")
+                .setParameter("holds", HoldingStore.HOLDER_PREFIX + "%")
                 .setParameter("channel", context.getChannel())
                 .setParameter("status", OutboxRecord.STATUS_PENDING)
                 .executeUpdate()

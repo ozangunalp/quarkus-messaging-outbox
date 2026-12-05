@@ -201,7 +201,7 @@ How the modes compare:
 | Rows written | One per message | Only for messages not acked at the commit | Only for messages not acked within `ack-wait`
 |===
 
-Optimistic mode relies on the relay respecting claims, as the polling relay does. A relay that reads the transaction log, such as Debezium, sends a held record as soon as it is written: a late ack then produces a duplicate.
+Optimistic mode relies on the relay respecting claims, as the polling record source does. Startup fails with another `relay.source`, such as Debezium, or with `remove-after-insert`: a relay that reads the transaction log would send a held record as soon as it is written. It also fails with `relay.delivery=kafka-transactional`, and with a store that cannot hold records; both Hibernate stores can.
 
 ==== Migrating from fallback mode
 
@@ -209,6 +209,49 @@ Optimistic mode relies on the relay respecting claims, as the polling relay does
 
 * In a JTA transaction, `send()` no longer waits for the broker: it completes once the message is sent, and the decision is taken at the commit.
 * A message without an outcome is written held, and the relay sends it only after a nack, `max-hold` or a crash. Fallback mode wrote it for the relay at once, so a late ack produced a duplicate.
+
+==== Transactional vs. optimistic
+
+[cols="1,2,2"]
+|===
+| | Transactional (default) | Optimistic
+
+| *When the record is written*
+| Always, in the caller's transaction.
+| Only when the broker has not acked by the commit. Most sends write nothing.
+
+| *When the message leaves*
+| After the commit, when the relay sends it.
+| At `send()`, before the commit.
+
+| *Latency*
+| Commit + relay poll + broker round trip.
+| Broker round trip only. The commit waits up to `ack-wait` (50 ms).
+
+| *Ordering*
+| `strict`, `key`, or `none`.
+| `none` only. A stored record is sent after later direct sends.
+
+| *Duplicate after a crash*
+| Yes: the record is sent again with the same outbox ID.
+| Rare: only when a held record's outcome is lost. The relay sends it.
+
+| *Rollback after the broker acked*
+| Impossible: the record is never visible.
+| The `OptimisticRollbackHandler` is called (best-effort). The message is on the broker.
+
+| *Exactly-once (Kafka transactional)*
+| Yes, with `relay.delivery=kafka-transactional`.
+| No. Incompatible with batched deliveries.
+
+| *Hibernate Reactive*
+| Yes.
+| Yes, but without a commit hook: `send()` waits for the outcome.
+
+| *Debezium / CDC*
+| Yes.
+| No. CDC would send a held record as soon as it is written.
+|===
 
 == Sending
 

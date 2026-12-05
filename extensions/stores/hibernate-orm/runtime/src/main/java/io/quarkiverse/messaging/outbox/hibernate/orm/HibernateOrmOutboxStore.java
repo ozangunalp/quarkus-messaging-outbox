@@ -23,6 +23,7 @@ import org.hibernate.Transaction;
 import org.jboss.logging.Logger;
 
 import io.quarkiverse.messaging.outbox.spi.ClaimRequest;
+import io.quarkiverse.messaging.outbox.spi.HoldingStore;
 import io.quarkiverse.messaging.outbox.spi.LeaseLostException;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecord;
 import io.quarkiverse.messaging.outbox.spi.OutboxStats;
@@ -34,7 +35,7 @@ import io.quarkus.runtime.BlockingOperationControl;
 import io.smallrye.mutiny.Uni;
 import io.smallrye.mutiny.infrastructure.Infrastructure;
 
-public class HibernateOrmOutboxStore implements OutboxStore {
+public class HibernateOrmOutboxStore implements OutboxStore, HoldingStore {
 
     private static final Logger log = Logger.getLogger(HibernateOrmOutboxStore.class);
 
@@ -188,17 +189,17 @@ public class HibernateOrmOutboxStore implements OutboxStore {
     }
 
     @Override
-    public Uni<Void> renewHolds(List<UUID> recordIds, String holder, Duration hold) {
-        return renew(recordIds, holder, hold);
+    public Uni<Void> renewHolds(Collection<Long> seqs, String holder, Duration hold) {
+        return renewBySeq(seqs, holder, hold);
     }
 
     @Override
-    public Uni<Boolean> endHold(UUID recordId, String holder, boolean delivered, boolean keep) {
+    public Uni<Boolean> endHold(long seq, String holder, boolean delivered, boolean keep) {
         return Uni.createFrom().item(() -> {
             try (StatelessSession session = sessionFactory.openStatelessSession()) {
                 Transaction tx = session.beginTransaction();
                 try {
-                    String where = " where outboxId = :id and claimedBy = :holder and claimedUntil > :now";
+                    String where = " where seq = :seq and claimedBy = :holder and claimedUntil > :now";
                     var query = delivered && !keep
                             ? session.createMutationQuery("delete from OutboxRecordEntity" + where)
                             : delivered
@@ -208,7 +209,7 @@ public class HibernateOrmOutboxStore implements OutboxStore {
                                     : session.createMutationQuery("update OutboxRecordEntity set"
                                             + " claimedBy = null, claimedUntil = null" + where);
                     int matched = query
-                            .setParameter("id", recordId)
+                            .setParameter("seq", seq)
                             .setParameter("holder", holder)
                             .setParameter("now", clock.instant())
                             .execute();
@@ -232,6 +233,7 @@ public class HibernateOrmOutboxStore implements OutboxStore {
                     session.delete(entity);
                 }
                 tx.commit();
+                record.setSeq(entity.getSeq());
                 afterCommit.run();
             } catch (Exception e) {
                 tx.rollback();
@@ -429,10 +431,6 @@ public class HibernateOrmOutboxStore implements OutboxStore {
 
     @Override
     public Uni<Void> renewClaims(List<UUID> recordIds, Duration lease) {
-        return renew(recordIds, context.getRelayInstanceId(), lease);
-    }
-
-    private Uni<Void> renew(List<UUID> recordIds, String owner, Duration lease) {
         if (recordIds.isEmpty()) {
             return Uni.createFrom().voidItem();
         }
@@ -446,6 +444,32 @@ public class HibernateOrmOutboxStore implements OutboxStore {
                                     + " where outboxId in :ids and claimedBy = :owner")
                             .setParameter("until", claimedUntil)
                             .setParameter("ids", recordIds)
+                            .setParameter("owner", context.getRelayInstanceId())
+                            .execute();
+                    tx.commit();
+                    return null;
+                } catch (Exception e) {
+                    tx.rollback();
+                    throw e;
+                }
+            }
+        }).runSubscriptionOn(Infrastructure.getDefaultWorkerPool());
+    }
+
+    private Uni<Void> renewBySeq(Collection<Long> seqs, String owner, Duration lease) {
+        if (seqs.isEmpty()) {
+            return Uni.createFrom().voidItem();
+        }
+        return Uni.createFrom().<Void> item(() -> {
+            try (StatelessSession session = sessionFactory.openStatelessSession()) {
+                Transaction tx = session.beginTransaction();
+                try {
+                    Instant claimedUntil = clock.instant().plus(lease);
+                    session.createMutationQuery(
+                            "update OutboxRecordEntity set claimedUntil = :until"
+                                    + " where seq in :seqs and claimedBy = :owner")
+                            .setParameter("until", claimedUntil)
+                            .setParameter("seqs", seqs)
                             .setParameter("owner", owner)
                             .execute();
                     tx.commit();
@@ -533,7 +557,10 @@ public class HibernateOrmOutboxStore implements OutboxStore {
     private void clearClaims(StatelessSession session) {
         session.createMutationQuery(
                 "update OutboxRecordEntity set claimedBy = null, claimedUntil = null"
-                        + " where channel = :channel and status = :status and claimedBy is not null")
+                        + " where channel = :channel and status = :status and claimedBy is not null"
+                        // Holds belong to an optimistic emitter, not to a relay.
+                        + " and claimedBy not like :holds")
+                .setParameter("holds", HoldingStore.HOLDER_PREFIX + "%")
                 .setParameter("channel", context.getChannel())
                 .setParameter("status", OutboxRecord.STATUS_PENDING)
                 .execute();

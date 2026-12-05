@@ -19,6 +19,7 @@ import org.jboss.logging.Logger;
 import io.quarkiverse.messaging.outbox.OptimisticRollbackHandler;
 import io.quarkiverse.messaging.outbox.OutboxEmitter;
 import io.quarkiverse.messaging.outbox.OutboxMetadata;
+import io.quarkiverse.messaging.outbox.spi.HoldingStore;
 import io.quarkiverse.messaging.outbox.spi.OutboxMetadataConverter;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecord;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecordMapper;
@@ -55,6 +56,8 @@ public class OutboxEmitterImpl<T> implements OutboxEmitter<T>, MessagePublisherP
 
     private final String channel;
     private final OutboxStore store;
+    /** The store, in optimistic mode. */
+    private final HoldingStore holdingStore;
     private final OutboxRecordMapper mapper;
     private final OutboxRelay relay;
     private final List<OutboxMetadataConverter> metadataConverters;
@@ -91,11 +94,18 @@ public class OutboxEmitterImpl<T> implements OutboxEmitter<T>, MessagePublisherP
         this.ackWait = config.ackWait();
         this.maxHold = config.maxHold();
         if (optimistic) {
+            if (!(store instanceof HoldingStore holding)) {
+                throw new IllegalStateException("outbox.mode=optimistic on channel '" + channel + "' needs a store"
+                        + " that holds records, but " + store.getClass().getName() + " does not implement "
+                        + HoldingStore.class.getName());
+            }
+            this.holdingStore = holding;
             this.rollbackHandler = rollbackHandler != null ? rollbackHandler : new LoggingRollbackHandler();
-            this.holds = new OptimisticHolds(store, channel, config.leaseDuration(), config.isKeepRetention(),
+            this.holds = new OptimisticHolds(holding, channel, config.leaseDuration(), config.isKeepRetention(),
                     this::signalRelay, Clock.systemUTC(), Infrastructure.getDefaultWorkerPool());
             this.directPublisher = Multi.createFrom().emitter(emitter -> this.internalEmitter = emitter);
         } else {
+            this.holdingStore = null;
             this.rollbackHandler = null;
             this.holds = null;
         }
@@ -151,13 +161,13 @@ public class OutboxEmitterImpl<T> implements OutboxEmitter<T>, MessagePublisherP
         return Uni.createFrom().deferred(() -> {
             CompletableFuture<Boolean> outcome = new CompletableFuture<>();
             // Hooked before the send: if the transaction cannot take the record, nothing is sent.
-            boolean hooked = store.hookCommit(new OptimisticCommit(record, keyed, enriched, outcome));
+            boolean hooked = holdingStore.hookCommit(new OptimisticCommit(record, keyed, enriched, outcome));
             direct.emit(withOutcome(wireMessage, outcome));
             if (hooked) {
                 return Uni.createFrom().voidItem();
             }
             return awaitOutcome(outcome)
-                    .chain(acked -> storeUnlessAcked(record, acked, outcome))
+                    .chain(sent -> storeUnlessAcked(record, sent, outcome))
                     .chain(() -> Uni.createFrom().completionStage(enriched.ack()));
         });
     }
@@ -177,50 +187,68 @@ public class OutboxEmitterImpl<T> implements OutboxEmitter<T>, MessagePublisherP
                 });
     }
 
+    /** What became of a direct send once {@code ack-wait} is over. */
+    private enum SendOutcome {
+        /** The broker has the message: nothing is written. */
+        ACKED,
+        /** The broker refused it: the record is written for the relay. */
+        NACKED,
+        /** No answer yet: the record is written held, and the hold ends when the answer comes. */
+        PENDING;
+
+        /** The outcome of a future completed with {@code true} for an ack and {@code false} for a nack. */
+        static SendOutcome of(Boolean acked) {
+            return acked == null ? PENDING : acked ? ACKED : NACKED;
+        }
+    }
+
     /**
-     * Waits up to {@code ack-wait} for the outcome: {@code true} for an ack, {@code false} for a nack, {@code null}
-     * for none yet. Emits on the caller's Vert.x context, if any: a Hibernate Reactive transaction lives there.
+     * Waits up to {@code ack-wait} for the outcome. Emits on the caller's Vert.x context, if any: a Hibernate Reactive
+     * transaction lives there.
      */
-    private Uni<Boolean> awaitOutcome(CompletableFuture<Boolean> outcome) {
+    private Uni<SendOutcome> awaitOutcome(CompletableFuture<Boolean> outcome) {
         if (ackWait.isZero() || outcome.isDone()) {
-            return Uni.createFrom().item(outcome.getNow(null));
+            return Uni.createFrom().item(SendOutcome.of(outcome.getNow(null)));
         }
         Context context = Vertx.currentContext();
-        Uni<Boolean> result = Uni.createFrom().completionStage(outcome.copy())
-                .ifNoItem().after(ackWait).recoverWithItem(() -> null);
+        Uni<SendOutcome> result = Uni.createFrom().completionStage(outcome.copy()).map(SendOutcome::of)
+                .ifNoItem().after(ackWait).recoverWithItem(SendOutcome.PENDING);
         return context == null ? result : result.emitOn(cmd -> context.runOnContext(v -> cmd.run()));
     }
 
     /** The same as {@link #awaitOutcome}, blocking: for the commit, on the transaction's thread. */
-    private Boolean awaitOutcomeBlocking(CompletableFuture<Boolean> outcome) {
+    private SendOutcome awaitOutcomeBlocking(CompletableFuture<Boolean> outcome) {
         if (ackWait.isZero()) {
-            return outcome.getNow(null);
+            return SendOutcome.of(outcome.getNow(null));
         }
         try {
-            return outcome.get(ackWait.toNanos(), TimeUnit.NANOSECONDS);
+            return SendOutcome.of(outcome.get(ackWait.toNanos(), TimeUnit.NANOSECONDS));
         } catch (TimeoutException | ExecutionException e) {
-            return null;
+            return SendOutcome.PENDING;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return outcome.getNow(null);
+            return SendOutcome.of(outcome.getNow(null));
         }
     }
 
-    /** Without a commit hook: writes nothing after an ack, the record after a nack, and the record held otherwise. */
-    private Uni<Void> storeUnlessAcked(OutboxRecord record, Boolean acked, CompletableFuture<Boolean> outcome) {
-        if (Boolean.TRUE.equals(acked)) {
-            return Uni.createFrom().voidItem();
-        }
-        if (Boolean.FALSE.equals(acked)) {
-            log.debugf("Outbox optimistic: storing nacked message %s on channel '%s'", record.getId(), channel);
-            return store.persist(record, this::signalRelay);
-        }
-        log.debugf("Outbox optimistic: no outcome for message %s on channel '%s' after %s, storing it held",
-                record.getId(), channel, ackWait);
-        holds.markHeld(record);
-        // The write may join the caller's transaction, which may still roll back: ending the hold then finds no record.
-        return store.persist(record, () -> {
-        }).invoke(() -> holds.track(record, bounded(outcome)));
+    /** Without a commit hook: writes the record as {@code sent} says. */
+    private Uni<Void> storeUnlessAcked(OutboxRecord record, SendOutcome sent, CompletableFuture<Boolean> outcome) {
+        return switch (sent) {
+            case ACKED -> Uni.createFrom().voidItem();
+            case NACKED -> {
+                log.debugf("Outbox optimistic: storing nacked message %s on channel '%s'", record.getId(), channel);
+                yield store.persist(record, this::signalRelay);
+            }
+            case PENDING -> {
+                log.debugf("Outbox optimistic: no outcome for message %s on channel '%s' after %s, storing it held",
+                        record.getId(), channel, ackWait);
+                holds.markHeld(record);
+                // The write may join the caller's transaction, which may still roll back: ending the hold then
+                // finds no record.
+                yield store.persist(record, () -> {
+                }).invoke(() -> holds.track(record, bounded(outcome)));
+            }
+        };
     }
 
     /** The outcome, failing once {@code max-hold} has passed without one. */
@@ -247,14 +275,14 @@ public class OutboxEmitterImpl<T> implements OutboxEmitter<T>, MessagePublisherP
      * The decision of one optimistic send in a JTA transaction, taken just before the commit. The send's outcome
      * may arrive at any time, from any thread: before the commit, while the commit waits, or after it.
      */
-    private final class OptimisticCommit implements OutboxStore.CommitHook {
+    private final class OptimisticCommit implements HoldingStore.CommitHook {
 
         private final OutboxRecord record;
         private final Message<?> sent;
         private final Message<?> enriched;
         private final CompletableFuture<Boolean> outcome;
-        private volatile boolean written;
-        private volatile boolean held;
+        /** What {@link #beforeCommit} decided. */
+        private volatile SendOutcome decided = SendOutcome.ACKED;
 
         OptimisticCommit(OutboxRecord record, Message<?> sent, Message<?> enriched,
                 CompletableFuture<Boolean> outcome) {
@@ -266,29 +294,31 @@ public class OutboxEmitterImpl<T> implements OutboxEmitter<T>, MessagePublisherP
 
         @Override
         public OutboxRecord beforeCommit() {
-            Boolean acked = awaitOutcomeBlocking(outcome);
-            if (Boolean.TRUE.equals(acked)) {
-                return null;
-            }
-            written = true;
-            if (acked == null) {
-                log.debugf("Outbox optimistic: no outcome for message %s on channel '%s' at commit, storing it held",
-                        record.getId(), channel);
-                holds.markHeld(record);
-                held = true;
-            } else {
-                log.debugf("Outbox optimistic: storing nacked message %s on channel '%s'", record.getId(), channel);
-            }
-            return record;
+            decided = awaitOutcomeBlocking(outcome);
+            return switch (decided) {
+                case ACKED -> null;
+                case NACKED -> {
+                    log.debugf("Outbox optimistic: storing nacked message %s on channel '%s'", record.getId(),
+                            channel);
+                    yield record;
+                }
+                case PENDING -> {
+                    log.debugf("Outbox optimistic: no outcome for message %s on channel '%s' at commit, storing it"
+                            + " held", record.getId(), channel);
+                    holds.markHeld(record);
+                    yield record;
+                }
+            };
         }
 
         @Override
         public void afterCompletion(boolean committed) {
             if (committed) {
-                if (held) {
-                    holds.track(record, bounded(outcome));
-                } else if (written) {
-                    signalRelay();
+                switch (decided) {
+                    case ACKED -> {
+                    }
+                    case NACKED -> signalRelay();
+                    case PENDING -> holds.track(record, bounded(outcome));
                 }
                 enriched.ack();
                 return;

@@ -170,6 +170,12 @@ public class OutboxEmitterFactory implements EmitterFactory<OutboxEmitterImpl<Ob
         if (POLLING_SOURCE.equals(sourceId)) {
             return null;
         }
+        if (OutboxConfig.MODE_OPTIMISTIC.equals(OutboxConfig.mode(channelConfig))) {
+            // Holds work through claims, which only the polling source honours. A source that reads the transaction
+            // log, such as Debezium, would send a held record as soon as it is written.
+            throw new IllegalStateException("outbox.mode=optimistic on channel '" + channelName + "' requires the '"
+                    + POLLING_SOURCE + "' record source, but outbox.relay.source is '" + sourceId + "'");
+        }
         Instance<OutboxRecordSource.Factory> selected = sourceFactories.select(Identifier.Literal.of(sourceId));
         if (selected.isUnsatisfied()) {
             throw new IllegalStateException("Unknown outbox record source '" + sourceId + "' for channel '"

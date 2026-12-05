@@ -152,6 +152,11 @@ public class OutboxConfig {
                     + " the record is deleted in the transaction that writes it, so only an external change data"
                     + " capture relay, reading the transaction log, can deliver it");
         }
+        if (optimistic && removeAfterInsert(config)) {
+            // A held record is in the transaction log as soon as it is written: CDC would send it at once.
+            throw new IllegalArgumentException("outbox.mode=optimistic does not support outbox.remove-after-insert:"
+                    + " change data capture ignores the holds of optimistic mode");
+        }
         return new OutboxConfig(
                 config.getOptionalValue("outbox.store", String.class).orElse(null),
                 config.getOptionalValue("outbox.key-extractor", String.class).orElse(null),

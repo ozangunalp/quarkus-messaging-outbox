@@ -16,8 +16,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.jboss.logging.Logger;
 
+import io.quarkiverse.messaging.outbox.spi.HoldingStore;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecord;
-import io.quarkiverse.messaging.outbox.spi.OutboxStore;
 
 /**
  * The records an optimistic emitter wrote held, while their direct sends have no outcome.
@@ -34,17 +34,18 @@ final class OptimisticHolds {
 
     private static final Logger log = Logger.getLogger(OptimisticHolds.class);
 
-    private final OutboxStore store;
+    private final HoldingStore store;
     private final String channel;
-    private final String holder = "hold-" + UUID.randomUUID();
+    private final String holder = HoldingStore.HOLDER_PREFIX + UUID.randomUUID();
     private final Duration hold;
     private final boolean keep;
     private final Runnable signal;
     private final Clock clock;
-    private final Map<UUID, Hold> holds = new ConcurrentHashMap<>();
+    /** By seq. */
+    private final Map<Long, Hold> holds = new ConcurrentHashMap<>();
     private final ScheduledFuture<?> renewal;
 
-    OptimisticHolds(OutboxStore store, String channel, Duration hold, boolean keep, Runnable signal, Clock clock,
+    OptimisticHolds(HoldingStore store, String channel, Duration hold, boolean keep, Runnable signal, Clock clock,
             ScheduledExecutorService scheduler) {
         this.store = store;
         this.channel = channel;
@@ -68,12 +69,12 @@ final class OptimisticHolds {
     }
 
     /**
-     * Tracks a held record once it is written. {@code outcome} completes with whether the direct send was acked;
-     * it fails if the send has no outcome in time, which ends the hold like a nack.
+     * Tracks a held record once it is written, and its {@code seq} is set. {@code outcome} completes with whether
+     * the direct send was acked; it fails if the send has no outcome in time, which ends the hold like a nack.
      */
     void track(OutboxRecord record, CompletionStage<Boolean> outcome) {
-        Hold h = new Hold(record.getId(), record.getClaimedUntil());
-        holds.put(h.id, h);
+        Hold h = new Hold(record.getSeq(), record.getId(), record.getClaimedUntil());
+        holds.put(h.seq, h);
         outcome.whenComplete((acked, failure) -> {
             if (failure != null) {
                 log.debugf("Outbox optimistic: no outcome for the direct send of %s on channel '%s', releasing it to"
@@ -94,22 +95,22 @@ final class OptimisticHolds {
         if (!h.ending.compareAndSet(false, true)) {
             return;
         }
-        store.endHold(h.id, holder, h.delivered, keep).subscribe().with(matched -> {
+        store.endHold(h.seq, holder, h.delivered, keep).subscribe().with(matched -> {
             h.ending.set(false);
             if (matched) {
-                holds.remove(h.id);
+                holds.remove(h.seq);
                 if (!h.delivered) {
                     signal.run();
                 }
             } else if (expired(h)) {
                 // The write was rolled back, or the hold expired and the relay owns the record.
-                holds.remove(h.id);
+                holds.remove(h.seq);
             }
         }, failure -> {
             h.ending.set(false);
             log.debugf(failure, "Outbox optimistic: could not end the hold of %s on channel '%s'", h.id, channel);
             if (expired(h)) {
-                holds.remove(h.id);
+                holds.remove(h.seq);
             }
         });
     }
@@ -120,16 +121,16 @@ final class OptimisticHolds {
 
     private void renew() {
         try {
-            List<UUID> pending = new ArrayList<>();
+            List<Long> pending = new ArrayList<>();
             for (Hold h : holds.values()) {
                 if (h.settled) {
                     end(h);
                 } else if (expired(h)) {
                     log.warnf("Outbox optimistic: the hold of %s on channel '%s' expired while its direct send was"
                             + " pending, the relay sends it", h.id, channel);
-                    holds.remove(h.id);
+                    holds.remove(h.seq);
                 } else {
-                    pending.add(h.id);
+                    pending.add(h.seq);
                 }
             }
             if (pending.isEmpty()) {
@@ -137,8 +138,8 @@ final class OptimisticHolds {
             }
             Instant until = clock.instant().plus(hold);
             store.renewHolds(pending, holder, hold).subscribe().with(v -> {
-                for (UUID id : pending) {
-                    Hold h = holds.get(id);
+                for (Long seq : pending) {
+                    Hold h = holds.get(seq);
                     if (h != null) {
                         h.until = until;
                     }
@@ -156,13 +157,16 @@ final class OptimisticHolds {
     }
 
     private static final class Hold {
+        final long seq;
+        /** The outbox ID, for logs. */
         final UUID id;
         volatile Instant until;
         volatile boolean settled;
         volatile boolean delivered;
         final AtomicBoolean ending = new AtomicBoolean();
 
-        Hold(UUID id, Instant until) {
+        Hold(long seq, UUID id, Instant until) {
+            this.seq = seq;
             this.id = id;
             this.until = until;
         }
