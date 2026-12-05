@@ -17,10 +17,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import io.quarkiverse.messaging.outbox.spi.ClaimRequest;
-import io.quarkiverse.messaging.outbox.spi.HoldingStore;
+import io.quarkiverse.messaging.outbox.spi.HoldingWriter;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecord;
 import io.quarkiverse.messaging.outbox.spi.OutboxStore;
 import io.quarkiverse.messaging.outbox.spi.OutboxStoreContext;
+import io.quarkiverse.messaging.outbox.spi.OutboxWrite;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.vertx.core.runtime.context.VertxContextSafetyToggle;
 import io.smallrye.common.annotation.Identifier;
@@ -30,14 +31,14 @@ import io.vertx.core.Context;
 import io.vertx.core.Vertx;
 
 /**
- * The {@link HoldingStore} methods of the Hibernate Reactive store: {@code endHold}, {@code renewHolds}, and holds
+ * The {@link HoldingWriter} methods of the Hibernate Reactive store: {@code endHold}, {@code renewHolds}, and holds
  * surviving a lease takeover. The same cases as {@code HibernateOrmStoreTest} s25 to s29.
  */
 @QuarkusTest
 public class ReactiveHoldingStoreTest {
 
     private static final String CHANNEL = "holding-store-test";
-    private static final String HOLDER = HoldingStore.HOLDER_PREFIX + "a";
+    private static final String HOLDER = HoldingWriter.HOLDER_PREFIX + "a";
     private static final ClaimRequest CLAIM_ALL = new ClaimRequest(100, Duration.ofSeconds(30), false, Set.of());
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
 
@@ -101,7 +102,7 @@ public class ReactiveHoldingStoreTest {
         OutboxRecord live = persist(store, "live", HOLDER, Instant.now().plusSeconds(30));
         OutboxRecord expired = persist(store, "expired", HOLDER, Instant.now().minusSeconds(1));
 
-        String other = HoldingStore.HOLDER_PREFIX + "b";
+        String other = HoldingWriter.HOLDER_PREFIX + "b";
         assertThat(await(holding(store).endHold(live.getSeq(), other, true, false))).isFalse();
         assertThat(await(holding(store).endHold(expired.getSeq(), HOLDER, true, false))).isFalse();
         assertThat(find(live.getId())).isNotNull();
@@ -114,7 +115,7 @@ public class ReactiveHoldingStoreTest {
         OutboxStore store = store("relay-1");
         Instant soon = Instant.now().plusSeconds(5);
         OutboxRecord mine = persist(store, "mine", HOLDER, soon);
-        OutboxRecord theirs = persist(store, "theirs", HoldingStore.HOLDER_PREFIX + "b", soon);
+        OutboxRecord theirs = persist(store, "theirs", HoldingWriter.HOLDER_PREFIX + "b", soon);
 
         await(holding(store).renewHolds(List.of(mine.getSeq(), theirs.getSeq()), HOLDER, Duration.ofMinutes(5)));
 
@@ -131,7 +132,7 @@ public class ReactiveHoldingStoreTest {
         OutboxRecord held = persist(previousOwner, "held", HOLDER, Instant.now().plusSeconds(30));
 
         OutboxStore newOwner = store("relay-new");
-        assertThat(await(newOwner.holdLease(Duration.ofSeconds(30), true))).isTrue();
+        assertThat(await(newOwner.acquireLease(Duration.ofSeconds(30)))).isTrue();
 
         assertThat(find(claimed.get(0).getId()).claimedBy()).isNull();
         assertThat(find(held.getId()).claimedBy()).isEqualTo(HOLDER);
@@ -141,8 +142,8 @@ public class ReactiveHoldingStoreTest {
         return factory.create(new OutboxStoreContext(CHANNEL, null, relayId));
     }
 
-    private static HoldingStore holding(OutboxStore store) {
-        return (HoldingStore) store;
+    private static HoldingWriter holding(OutboxStore store) {
+        return (HoldingWriter) store;
     }
 
     /** Writes a record through the store, in a transaction of the caller, as the emitter does. */
@@ -155,8 +156,8 @@ public class ReactiveHoldingStoreTest {
         record.setStatus(OutboxRecord.STATUS_PENDING);
         record.setClaimedBy(claimedBy);
         record.setClaimedUntil(claimedUntil);
-        onContext(() -> sf.withTransaction(s -> store.persist(record, () -> {
-        })));
+        onContext(() -> sf.withTransaction(s -> store.write(OutboxWrite.of(record, () -> {
+        }))));
         assertThat(record.getSeq()).as("persist sets the seq").isPositive();
         return record;
     }

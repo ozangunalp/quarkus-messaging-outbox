@@ -19,11 +19,13 @@ import org.jboss.logging.Logger;
 import io.quarkiverse.messaging.outbox.OptimisticRollbackHandler;
 import io.quarkiverse.messaging.outbox.OutboxEmitter;
 import io.quarkiverse.messaging.outbox.OutboxMetadata;
-import io.quarkiverse.messaging.outbox.spi.HoldingStore;
+import io.quarkiverse.messaging.outbox.spi.HoldingWriter;
 import io.quarkiverse.messaging.outbox.spi.OutboxMetadataConverter;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecord;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecordMapper;
 import io.quarkiverse.messaging.outbox.spi.OutboxStore;
+import io.quarkiverse.messaging.outbox.spi.OutboxWrite;
+import io.quarkiverse.messaging.outbox.spi.OutboxWriter;
 import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
 import io.smallrye.mutiny.infrastructure.Infrastructure;
@@ -47,7 +49,7 @@ import io.vertx.core.Vertx;
  * outcome arrives. If the transaction rolls back after the broker acked, the {@link OptimisticRollbackHandler} is
  * called.</li>
  * <li>Otherwise (Hibernate Reactive, or no transaction), {@code send()} waits up to {@code ack-wait} for the outcome
- * and decides the same way, writing the record through {@link OutboxStore#persist}.</li>
+ * and decides the same way, writing the record through {@link OutboxWriter#write}.</li>
  * </ul>
  */
 public class OutboxEmitterImpl<T> implements OutboxEmitter<T>, MessagePublisherProvider<Object> {
@@ -55,9 +57,16 @@ public class OutboxEmitterImpl<T> implements OutboxEmitter<T>, MessagePublisherP
     private static final Logger log = Logger.getLogger(OutboxEmitterImpl.class);
 
     private final String channel;
-    private final OutboxStore store;
+    private final OutboxWriter store;
     /** The store, in optimistic mode. */
-    private final HoldingStore holdingStore;
+    private final HoldingWriter holdingStore;
+    /** The store assigns the id: the emitter assigns none, and refuses one set by the application. */
+    private final boolean storeAssignsId;
+    /**
+     * The store is also read by our relay, so the metadata converters store connector metadata in the record's
+     * headers. A write-only store's records are relayed by something else, which can't read that format.
+     */
+    private final boolean convertMetadata;
     private final OutboxRecordMapper mapper;
     private final OutboxRelay relay;
     private final List<OutboxMetadataConverter> metadataConverters;
@@ -72,7 +81,7 @@ public class OutboxEmitterImpl<T> implements OutboxEmitter<T>, MessagePublisherP
     private Multi<Message<?>> directPublisher;
     private volatile MultiEmitter<? super Message<?>> internalEmitter;
 
-    public OutboxEmitterImpl(String channel, OutboxStore store, OutboxRecordMapper mapper, OutboxRelay relay,
+    public OutboxEmitterImpl(String channel, OutboxWriter store, OutboxRecordMapper mapper, OutboxRelay relay,
             List<OutboxMetadataConverter> metadataConverters, KeyValueExtractor keyExtractor, OutboxConfig config) {
         this(channel, store, mapper, relay, metadataConverters, keyExtractor, config, null);
     }
@@ -81,7 +90,7 @@ public class OutboxEmitterImpl<T> implements OutboxEmitter<T>, MessagePublisherP
      * @param rollbackHandler called in optimistic mode when the broker acked a message whose transaction rolled
      *        back; {@code null} logs a warning
      */
-    public OutboxEmitterImpl(String channel, OutboxStore store, OutboxRecordMapper mapper, OutboxRelay relay,
+    public OutboxEmitterImpl(String channel, OutboxWriter store, OutboxRecordMapper mapper, OutboxRelay relay,
             List<OutboxMetadataConverter> metadataConverters, KeyValueExtractor keyExtractor, OutboxConfig config,
             OptimisticRollbackHandler rollbackHandler) {
         this.channel = channel;
@@ -93,11 +102,13 @@ public class OutboxEmitterImpl<T> implements OutboxEmitter<T>, MessagePublisherP
         this.optimistic = config.isOptimistic();
         this.ackWait = config.ackWait();
         this.maxHold = config.maxHold();
+        this.storeAssignsId = store.features().contains(OutboxWriter.Feature.ASSIGNS_ID);
+        this.convertMetadata = store instanceof OutboxStore;
         if (optimistic) {
-            if (!(store instanceof HoldingStore holding)) {
+            if (!(store instanceof HoldingWriter holding)) {
                 throw new IllegalStateException("outbox.mode=optimistic on channel '" + channel + "' needs a store"
                         + " that holds records, but " + store.getClass().getName() + " does not implement "
-                        + HoldingStore.class.getName());
+                        + HoldingWriter.class.getName());
             }
             this.holdingStore = holding;
             this.rollbackHandler = rollbackHandler != null ? rollbackHandler : new LoggingRollbackHandler();
@@ -134,11 +145,20 @@ public class OutboxEmitterImpl<T> implements OutboxEmitter<T>, MessagePublisherP
         Message<? extends T> keyed = enrichWithKey(message);
         Message<? extends T> enriched = unwrapPayload(keyed);
         OutboxRecord record = mapper.toRecord(channel, enriched);
-        assignId(record, keyed);
+        if (storeAssignsId) {
+            if (requestedId(keyed).isPresent()) {
+                return Uni.createFrom().failure(new IllegalArgumentException("The store of channel '" + channel
+                        + "' assigns the outbox ID itself, so OutboxMetadata.withId cannot set one"));
+            }
+            record.setId(null);
+        } else {
+            assignId(record, keyed);
+        }
         // Converters see the message as sent, before a wrapper payload such as Record<K, V> is unwrapped.
         extractMetadata(record, keyed);
-        log.debugf("Outbox persisting message on channel '%s'", channel);
-        return store.persist(record, this::signalRelay).chain(() -> Uni.createFrom().completionStage(enriched.ack()));
+        log.debugf("Outbox writing message on channel '%s'", channel);
+        return store.write(new OutboxWrite(record, keyed.getMetadata(), this::signalRelay))
+                .chain(() -> Uni.createFrom().completionStage(enriched.ack()));
     }
 
     private <M extends Message<? extends T>> Uni<Void> sendOptimistic(M message) {
@@ -151,7 +171,7 @@ public class OutboxEmitterImpl<T> implements OutboxEmitter<T>, MessagePublisherP
         MultiEmitter<? super Message<?>> direct = internalEmitter;
         if (direct == null) {
             log.debugf("Outbox optimistic: no subscriber on channel '%s', storing to outbox", channel);
-            return store.persist(record, this::signalRelay)
+            return store.write(new OutboxWrite(record, keyed.getMetadata(), this::signalRelay))
                     .chain(() -> Uni.createFrom().completionStage(enriched.ack()));
         }
         Type payloadType = resolveType(record.getPayloadType());
@@ -167,7 +187,7 @@ public class OutboxEmitterImpl<T> implements OutboxEmitter<T>, MessagePublisherP
                 return Uni.createFrom().voidItem();
             }
             return awaitOutcome(outcome)
-                    .chain(sent -> storeUnlessAcked(record, sent, outcome))
+                    .chain(result -> storeUnlessAcked(record, keyed, result, outcome))
                     .chain(() -> Uni.createFrom().completionStage(enriched.ack()));
         });
     }
@@ -231,13 +251,14 @@ public class OutboxEmitterImpl<T> implements OutboxEmitter<T>, MessagePublisherP
         }
     }
 
-    /** Without a commit hook: writes the record as {@code sent} says. */
-    private Uni<Void> storeUnlessAcked(OutboxRecord record, SendOutcome sent, CompletableFuture<Boolean> outcome) {
-        return switch (sent) {
+    /** Without a commit hook: writes the record as {@code result} says. */
+    private Uni<Void> storeUnlessAcked(OutboxRecord record, Message<?> sent, SendOutcome result,
+            CompletableFuture<Boolean> outcome) {
+        return switch (result) {
             case ACKED -> Uni.createFrom().voidItem();
             case NACKED -> {
                 log.debugf("Outbox optimistic: storing nacked message %s on channel '%s'", record.getId(), channel);
-                yield store.persist(record, this::signalRelay);
+                yield store.write(new OutboxWrite(record, sent.getMetadata(), this::signalRelay));
             }
             case PENDING -> {
                 log.debugf("Outbox optimistic: no outcome for message %s on channel '%s' after %s, storing it held",
@@ -245,8 +266,8 @@ public class OutboxEmitterImpl<T> implements OutboxEmitter<T>, MessagePublisherP
                 holds.markHeld(record);
                 // The write may join the caller's transaction, which may still roll back: ending the hold then
                 // finds no record.
-                yield store.persist(record, () -> {
-                }).invoke(() -> holds.track(record, bounded(outcome)));
+                yield store.write(new OutboxWrite(record, sent.getMetadata(), null))
+                        .invoke(() -> holds.track(record, bounded(outcome)));
             }
         };
     }
@@ -275,7 +296,7 @@ public class OutboxEmitterImpl<T> implements OutboxEmitter<T>, MessagePublisherP
      * The decision of one optimistic send in a JTA transaction, taken just before the commit. The send's outcome
      * may arrive at any time, from any thread: before the commit, while the commit waits, or after it.
      */
-    private final class OptimisticCommit implements HoldingStore.CommitHook {
+    private final class OptimisticCommit implements HoldingWriter.CommitHook {
 
         private final OutboxRecord record;
         private final Message<?> sent;
@@ -371,7 +392,7 @@ public class OutboxEmitterImpl<T> implements OutboxEmitter<T>, MessagePublisherP
      * converters and the store. The application's {@link OutboxMetadata#withId} wins over an ID the mapper set.
      */
     private static void assignId(OutboxRecord record, Message<?> message) {
-        Optional<UUID> requested = message.getMetadata(OutboxMetadata.class).flatMap(OutboxMetadata::getId);
+        Optional<UUID> requested = requestedId(message);
         if (requested.isPresent()) {
             record.setId(requested.get());
         } else if (record.getId() == null) {
@@ -379,7 +400,15 @@ public class OutboxEmitterImpl<T> implements OutboxEmitter<T>, MessagePublisherP
         }
     }
 
+    /** The outbox ID the application set with {@link OutboxMetadata#withId}, if any. */
+    private static Optional<UUID> requestedId(Message<?> message) {
+        return message.getMetadata(OutboxMetadata.class).flatMap(OutboxMetadata::getId);
+    }
+
     private void extractMetadata(OutboxRecord record, Message<?> message) {
+        if (!convertMetadata) {
+            return;
+        }
         for (OutboxMetadataConverter converter : metadataConverters) {
             record.getHeaders().putAll(converter.extract(message));
         }

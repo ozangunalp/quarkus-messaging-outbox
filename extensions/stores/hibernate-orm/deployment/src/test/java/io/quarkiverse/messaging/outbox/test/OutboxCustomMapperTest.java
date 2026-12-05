@@ -27,6 +27,7 @@ import io.quarkiverse.messaging.outbox.spi.OutboxRecord;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecordMapper;
 import io.quarkiverse.messaging.outbox.spi.OutboxStore;
 import io.quarkiverse.messaging.outbox.spi.OutboxStoreContext;
+import io.quarkiverse.messaging.outbox.spi.OutboxWrite;
 import io.quarkus.test.QuarkusExtensionTest;
 
 public class OutboxCustomMapperTest {
@@ -108,8 +109,8 @@ public class OutboxCustomMapperTest {
         @Transactional
         public void persistViaMapper(OutboxStore store, String payload) {
             OutboxRecord record = mapper.toRecord("custom-channel", Message.of(payload));
-            store.persist(record, () -> {
-            }).await().indefinitely();
+            store.write(OutboxWrite.of(record, () -> {
+            })).await().indefinitely();
         }
 
         @Transactional

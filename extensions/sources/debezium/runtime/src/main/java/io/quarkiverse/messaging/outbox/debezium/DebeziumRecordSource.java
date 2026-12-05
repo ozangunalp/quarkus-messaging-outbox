@@ -152,7 +152,7 @@ public final class DebeziumRecordSource implements OutboxRecordSource {
     @Override
     public Uni<Void> close(List<OutboxRecord> unsent) {
         // Unsent records stay pending in the table: the next reader's snapshot finds them.
-        return Uni.createFrom().deferred(() -> store.holdLease(Duration.ZERO))
+        return Uni.createFrom().<Void> deferred(store::releaseLease)
                 .onFailure().invoke(e -> log.warnf(e, "Failed to give up the lease on channel '%s'", channel))
                 .onFailure().recoverWithNull()
                 .replaceWithVoid();
@@ -166,7 +166,9 @@ public final class DebeziumRecordSource implements OutboxRecordSource {
         }
         boolean acquire = !leaseHeld;
         leaseRequestPending = true;
-        Uni.createFrom().deferred(() -> store.holdLease(leaseDuration, acquire))
+        Uni.createFrom().<Boolean> deferred(() -> acquire
+                ? store.acquireLease(leaseDuration)
+                : store.renewLease(leaseDuration))
                 .emitOn(context)
                 .subscribe().with(held -> {
                     leaseRequestPending = false;

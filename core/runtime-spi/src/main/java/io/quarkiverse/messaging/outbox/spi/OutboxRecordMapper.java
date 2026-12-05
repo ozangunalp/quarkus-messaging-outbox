@@ -21,4 +21,12 @@ public interface OutboxRecordMapper {
 
     /** Deserializes an {@link OutboxRecord} back into a {@link Message}, using {@code payloadType} for the payload. */
     Message<?> toMessage(OutboxRecord record, Type payloadType);
+
+    /**
+     * The content type of the payloads this mapper produces, for example {@code application/json}, or {@code null}
+     * when it is unknown or varies. Stores see it through {@link OutboxStoreContext#getContentType()}.
+     */
+    default String contentType() {
+        return null;
+    }
 }

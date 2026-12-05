@@ -9,24 +9,14 @@ import java.util.UUID;
 import io.smallrye.mutiny.Uni;
 
 /**
- * Persistence operations for the outbox table. Implementations are created by a {@link Factory} bean,
- * qualified with {@code @Identifier} (e.g., {@code "hibernate-orm"} or {@code "hibernate-reactive"}).
+ * The relay side of a store: the operations the relay needs to read and settle the records an {@link OutboxWriter}
+ * wrote. Implementations are created by a {@link Factory} bean, qualified with {@code @Identifier} (e.g.,
+ * {@code "hibernate-orm"} or {@code "hibernate-reactive"}).
  * <p>
- * {@link #persist} runs in the caller's transaction. All other methods run in short transactions of their own,
+ * {@link #write} runs in the caller's transaction. All other methods run in short transactions of their own,
  * on a worker thread (Hibernate ORM) or a dedicated Vert.x context (Hibernate Reactive).
  */
-public interface OutboxStore {
-
-    /**
-     * Writes the record in the caller's transaction. {@code afterCommit} is called once the transaction
-     * commits, to signal the relay. The returned Uni completes when the record is written, not when it
-     * is delivered.
-     * <p>
-     * A record that carries {@code claimedBy} and {@code claimedUntil} is written claimed: the relay skips it until
-     * the claim expires. Optimistic mode writes records this way to hold them while the direct send is pending (see
-     * {@link HoldingStore}). The store sets the record's {@code seq} once the record is inserted.
-     */
-    Uni<Void> persist(OutboxRecord record, Runnable afterCommit);
+public interface OutboxStore extends OutboxWriter {
 
     /**
      * Claims up to {@link ClaimRequest#max()} pending records, oldest first, using
@@ -65,21 +55,29 @@ public interface OutboxStore {
     Uni<Void> renewClaims(List<UUID> recordIds, Duration lease);
 
     /**
-     * Acquires or renews the channel lease, or gives it up when {@code lease} is zero.
+     * Acquires the channel lease for {@code lease}, when it is free, expired, or already the caller's.
      * <p>
-     * With {@code acquire}, the caller does not hold the lease yet. If it obtains it, the same transaction clears
-     * the claims on the channel's pending records: records claimed by a previous holder, or by the caller before it
-     * lost the lease, are then claimed again in order instead of being skipped until their claims expire. Holds
-     * ({@link HoldingStore#HOLDER_PREFIX}) are not claims of a relay, and are left alone.
+     * The caller does not hold the lease yet. If it obtains it, the same transaction clears the claims on the
+     * channel's pending records: records claimed by a previous holder, or by the caller before it lost the lease, are
+     * then claimed again in order instead of being skipped until their claims expire. Holds
+     * ({@link HoldingWriter#HOLDER_PREFIX}) are not claims of a relay, and are left alone.
      *
      * @return whether the caller holds the lease
      */
-    Uni<Boolean> holdLease(Duration lease, boolean acquire);
+    Uni<Boolean> acquireLease(Duration lease);
 
-    /** Renews the channel lease, or gives it up when {@code lease} is zero. */
-    default Uni<Boolean> holdLease(Duration lease) {
-        return holdLease(lease, false);
-    }
+    /**
+     * Extends the channel lease the caller holds to {@code lease} from now. Claims are left alone.
+     * <p>
+     * A free or expired lease is taken too, but without clearing claims: a caller that did not hold the lease uses
+     * {@link #acquireLease} instead.
+     *
+     * @return whether the caller holds the lease
+     */
+    Uni<Boolean> renewLease(Duration lease);
+
+    /** Gives up the channel lease, if the caller holds it. */
+    Uni<Void> releaseLease();
 
     /** Returns the number of pending and failed records, and the age of the oldest pending record. */
     Uni<OutboxStats> stats();
@@ -88,7 +86,8 @@ public interface OutboxStore {
     Uni<Integer> purge(Instant sentBefore);
 
     /** Creates the store for one channel. Implementations are CDI beans qualified with {@code @Identifier}. */
-    interface Factory {
+    interface Factory extends OutboxWriter.Factory {
+        @Override
         OutboxStore create(OutboxStoreContext context);
     }
 }

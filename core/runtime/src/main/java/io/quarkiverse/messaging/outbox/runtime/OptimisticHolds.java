@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.jboss.logging.Logger;
 
-import io.quarkiverse.messaging.outbox.spi.HoldingStore;
+import io.quarkiverse.messaging.outbox.spi.HoldingWriter;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecord;
 
 /**
@@ -34,9 +34,9 @@ final class OptimisticHolds {
 
     private static final Logger log = Logger.getLogger(OptimisticHolds.class);
 
-    private final HoldingStore store;
+    private final HoldingWriter store;
     private final String channel;
-    private final String holder = HoldingStore.HOLDER_PREFIX + UUID.randomUUID();
+    private final String holder = HoldingWriter.HOLDER_PREFIX + UUID.randomUUID();
     private final Duration hold;
     private final boolean keep;
     private final Runnable signal;
@@ -45,7 +45,7 @@ final class OptimisticHolds {
     private final Map<Long, Hold> holds = new ConcurrentHashMap<>();
     private final ScheduledFuture<?> renewal;
 
-    OptimisticHolds(HoldingStore store, String channel, Duration hold, boolean keep, Runnable signal, Clock clock,
+    OptimisticHolds(HoldingWriter store, String channel, Duration hold, boolean keep, Runnable signal, Clock clock,
             ScheduledExecutorService scheduler) {
         this.store = store;
         this.channel = channel;

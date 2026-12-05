@@ -201,7 +201,7 @@ How the modes compare:
 | Rows written | One per message | Only for messages not acked at the commit | Only for messages not acked within `ack-wait`
 |===
 
-Optimistic mode relies on the relay respecting claims, as the polling record source does. Startup fails with another `relay.source`, such as Debezium, or with `remove-after-insert`: a relay that reads the transaction log would send a held record as soon as it is written. It also fails with `relay.delivery=kafka-transactional`, and with a store that cannot hold records; both Hibernate stores can.
+Optimistic mode relies on the relay respecting claims, as the polling record source does. Startup fails with a `relay.source` that does not, such as Debezium, or with `remove-after-insert`: a relay that reads the transaction log would send a held record as soon as it is written. It also fails with `relay.enabled=false`, since only the relay sends what the direct send could not; with `relay.delivery=kafka-transactional`; and with a store that cannot hold records (one that does not implement `HoldingWriter`). Both Hibernate stores can. A `rollback-handler` also fails at startup on a store that cannot hook into the caller's commit, such as the Hibernate Reactive store.
 
 ==== Migrating from fallback mode
 
@@ -495,6 +495,17 @@ Without a transaction, `send` fails with `No active transaction`, unless `requir
 * `@Transactional` support for reactive code is a preview feature of Quarkus.
 ====
 
+[[custom-stores]]
+=== Custom stores
+
+`outbox.store` can name any `OutboxWriter.Factory` bean, by its `@Identifier`. What the factory creates decides what the channel can do:
+
+* An `OutboxWriter` only writes records, in the caller's transaction. Something else relays them, so the relay is disabled by default, and startup fails if the channel sets `relay.enabled=true` or any relay setting. Use the `outbox-write-only` connector on such a channel (see <<external-cdc>>). The writer receives the message's metadata with each record; the `OutboxMetadataConverter` headers are not computed for it.
+* An `OutboxStore` also serves this extension's relay: it adds the claim, delete and lease operations.
+* A `HoldingWriter` can write held records, which optimistic mode needs.
+
+A writer declares what else it supports through `features()`. Startup fails when a setting needs a feature the store does not declare: `COMMIT_HOOK` for an optimistic `rollback-handler`, `REMOVE_AFTER_INSERT` for `remove-after-insert`. A writer that declares `ASSIGNS_ID` gets records without an ID, refuses an ID set with `OutboxMetadata.withId`, and needs the relay disabled.
+
 [[schema]]
 === Database schema
 
@@ -766,6 +777,14 @@ Other databases with a Debezium connector have no defaults and are not tested. T
 
 Set `outbox.relay.enabled=false` to keep only the write side of this extension, and run Debezium yourself, for example on Kafka Connect, as the relay:
 
+[source,properties]
+----
+mp.messaging.outgoing.customer-events.connector=outbox-write-only
+mp.messaging.outgoing.customer-events.outbox.relay.enabled=false
+----
+
+The channel still needs a connector, but nothing ever reaches it. The `outbox-write-only` connector sends nothing and needs no broker settings. It is registered only when a channel names it, so the application's other channels keep the automatic connector attachment. Startup fails if a channel names it with the relay enabled.
+
 image::outbox-external-cdc.svg[The outbox with the relay disabled: the application writes the record, and a Debezium connector on Kafka Connect reads the transaction log and writes to Kafka,680]
 
 1. The application inserts the record in its business transaction. Its own relay is disabled.
@@ -862,7 +881,7 @@ All keys sit under `mp.messaging.outgoing.<channel>.outbox.`.
 | `store` | auto-detected | `hibernate-orm` or `hibernate-reactive`.
 | `persistence-unit` | default unit | Hibernate ORM store only. Persistence unit whose session writes and relays the records. It must be the unit the outbox entities belong to, set by `quarkus.messaging-outbox.persistence-unit`.
 | `require-transaction` | `true` (`false` in optimistic mode) | Fail `send` when no transaction is active.
-| `relay.enabled` | `true` | Set to `false` when another process drains the table (e.g., Debezium CDC).
+| `relay.enabled` | `true` (`false` with a write-only store) | Set to `false` when another process drains the table (e.g., Debezium CDC), and use the `outbox-write-only` connector (see <<external-cdc>>). Optimistic mode needs the relay.
 | `remove-after-insert` | `false` | Delete the record in the transaction that writes it, so the table stays empty. Only with `relay.enabled=false` and a relay that reads the transaction log, such as Debezium on Kafka Connect: nothing else can see the record. Startup fails if the relay is enabled.
 | `relay.source` | `polling` | The record source for the relay. `polling` claims from the outbox table, `debezium` reads the transaction log (see <<debezium>>). Other values name an `OutboxRecordSource.Factory` bean.
 | `relay.delivery` | `channel` | How the relay hands records to the broker. `channel` sends through the channel's connector, `kafka-transactional` sends in Kafka transactions (see <<kafka-exactly-once>>). Other values name an `OutboxDelivery.Factory` bean.

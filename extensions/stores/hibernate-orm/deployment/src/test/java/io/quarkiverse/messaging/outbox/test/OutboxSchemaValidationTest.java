@@ -77,7 +77,7 @@ public class OutboxSchemaValidationTest {
         assertThat(reclaimed).hasSize(1);
         assertThat(reclaimed.get(0).getMsgKey()).isEqualTo("key-1");
         assertThat(reclaimed.get(0).getLastError()).hasSize(OutboxRecordEntity.LAST_ERROR_LENGTH);
-        assertThat(store.holdLease(Duration.ofSeconds(30)).await().indefinitely()).isTrue();
+        assertThat(store.renewLease(Duration.ofSeconds(30)).await().indefinitely()).isTrue();
         assertThat(store.stats().await().indefinitely().failed()).isEqualTo(1);
     }
 

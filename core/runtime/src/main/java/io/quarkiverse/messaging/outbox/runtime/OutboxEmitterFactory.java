@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -33,6 +34,7 @@ import io.quarkiverse.messaging.outbox.spi.OutboxRecordMapper;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecordSource;
 import io.quarkiverse.messaging.outbox.spi.OutboxStore;
 import io.quarkiverse.messaging.outbox.spi.OutboxStoreContext;
+import io.quarkiverse.messaging.outbox.spi.OutboxWriter;
 import io.smallrye.common.annotation.Identifier;
 import io.smallrye.reactive.messaging.ChannelRegistry;
 import io.smallrye.reactive.messaging.EmitterConfiguration;
@@ -50,9 +52,10 @@ public class OutboxEmitterFactory implements EmitterFactory<OutboxEmitterImpl<Ob
     @Inject
     ChannelRegistry channelRegistry;
 
+    /** Every store factory, write-only or not: an {@link OutboxStore.Factory} is also an {@link OutboxWriter.Factory}. */
     @Inject
     @Any
-    Instance<OutboxStore.Factory> storeFactories;
+    Instance<OutboxWriter.Factory> storeFactories;
 
     @Inject
     Instance<OutboxRecordMapper> mapperInstance;
@@ -117,19 +120,30 @@ public class OutboxEmitterFactory implements EmitterFactory<OutboxEmitterImpl<Ob
                             + "'. Add quarkus-messaging-outbox-jackson or provide a custom mapper.");
         }
 
-        OutboxConfig outboxConfig = OutboxConfig.from(channelConfig);
         OutboxRecordMapper mapper = mapperInstance.get();
-        OutboxStore.Factory storeFactory = resolveStoreFactory(outboxConfig, channelName);
-        KeyValueExtractor extractor = resolveKeyExtractor(outboxConfig);
+        OutboxWriter.Factory storeFactory = resolveStoreFactory(channelConfig, channelName);
         String relayId = UUID.randomUUID().toString();
 
-        OutboxStoreContext context = new OutboxStoreContext(channelName, channelConfig, relayId);
-        OutboxStore store = storeFactory.create(context);
-        stores.put(channelName, store);
+        OutboxStoreContext context = new OutboxStoreContext(channelName, channelConfig, relayId, mapper.contentType());
+        OutboxWriter writer = storeFactory.create(context);
+        // A write-only store's records are relayed by something else: the relay is off unless the channel says
+        // otherwise, which the checks refuse.
+        OutboxConfig outboxConfig = OutboxConfig.from(channelConfig, !(writer instanceof OutboxStore));
+        OutboxChannelChecks.checkWriter(channelName, channelConfig, writer, outboxConfig);
+        KeyValueExtractor extractor = resolveKeyExtractor(outboxConfig);
+        if (writer instanceof OutboxStore store) {
+            stores.put(channelName, store);
+        }
         List<OutboxMetadataConverter> converters = resolveMetadataConverters(channelConfig);
         OutboxRelay relay = null;
         if (outboxConfig.relayEnabled()) {
-            OutboxRecordSource.Factory sourceFactory = resolveSourceFactory(channelConfig, channelName);
+            // The checks refuse an enabled relay on a write-only store.
+            OutboxStore store = (OutboxStore) writer;
+            String sourceId = sourceId(channelConfig);
+            OutboxRecordSource.Factory sourceFactory = resolveSourceFactory(sourceId, channelName);
+            // The built-in polling source honours claims.
+            OutboxChannelChecks.checkSource(channelName, outboxConfig, sourceId,
+                    sourceFactory == null || sourceFactory.respectsClaims());
             OutboxDelivery.Factory deliveryFactory = resolveDeliveryFactory(channelConfig, channelName, outboxConfig);
             relay = new OutboxRelay(store, mapper, converters, outboxConfig, Clock.systemUTC(), channelName, vertx,
                     sourceFactory, channelConfig, deliveryFactory);
@@ -138,7 +152,7 @@ public class OutboxEmitterFactory implements EmitterFactory<OutboxEmitterImpl<Ob
         OptimisticRollbackHandler rollbackHandler = outboxConfig.isOptimistic()
                 ? resolveRollbackHandler(outboxConfig, channelName)
                 : null;
-        OutboxEmitterImpl<Object> emitter = new OutboxEmitterImpl<>(channelName, store, mapper, relay, converters,
+        OutboxEmitterImpl<Object> emitter = new OutboxEmitterImpl<>(channelName, writer, mapper, relay, converters,
                 extractor, outboxConfig, rollbackHandler);
         emitters.add(emitter);
         return emitter;
@@ -160,21 +174,19 @@ public class OutboxEmitterFactory implements EmitterFactory<OutboxEmitterImpl<Ob
         }).orElse(null);
     }
 
+    /** The value of {@code outbox.relay.source}, {@code polling} by default. */
+    private static String sourceId(Config channelConfig) {
+        return channelConfig == null ? POLLING_SOURCE
+                : channelConfig.getOptionalValue("outbox.relay.source", String.class).orElse(POLLING_SOURCE);
+    }
+
     /**
      * The record source named by {@code outbox.relay.source}, or {@code null} for the built-in polling source.
      * Other sources are beans implementing {@link OutboxRecordSource.Factory}, qualified with {@code @Identifier}.
      */
-    private OutboxRecordSource.Factory resolveSourceFactory(Config channelConfig, String channelName) {
-        String sourceId = channelConfig == null ? POLLING_SOURCE
-                : channelConfig.getOptionalValue("outbox.relay.source", String.class).orElse(POLLING_SOURCE);
+    private OutboxRecordSource.Factory resolveSourceFactory(String sourceId, String channelName) {
         if (POLLING_SOURCE.equals(sourceId)) {
             return null;
-        }
-        if (OutboxConfig.MODE_OPTIMISTIC.equals(OutboxConfig.mode(channelConfig))) {
-            // Holds work through claims, which only the polling source honours. A source that reads the transaction
-            // log, such as Debezium, would send a held record as soon as it is written.
-            throw new IllegalStateException("outbox.mode=optimistic on channel '" + channelName + "' requires the '"
-                    + POLLING_SOURCE + "' record source, but outbox.relay.source is '" + sourceId + "'");
         }
         Instance<OutboxRecordSource.Factory> selected = sourceFactories.select(Identifier.Literal.of(sourceId));
         if (selected.isUnsatisfied()) {
@@ -216,13 +228,16 @@ public class OutboxEmitterFactory implements EmitterFactory<OutboxEmitterImpl<Ob
         }
     }
 
-    private OutboxStore.Factory resolveStoreFactory(OutboxConfig config, String channelName) {
-        return config.store()
-                .map(storeId -> {
-                    Instance<OutboxStore.Factory> selected = storeFactories.select(Identifier.Literal.of(storeId));
+    /** The factory named by {@code outbox.store}, or the default one. */
+    private OutboxWriter.Factory resolveStoreFactory(Config channelConfig, String channelName) {
+        Optional<String> storeId = channelConfig == null ? Optional.empty()
+                : channelConfig.getOptionalValue("outbox.store", String.class);
+        return storeId
+                .map(id -> {
+                    Instance<OutboxWriter.Factory> selected = storeFactories.select(Identifier.Literal.of(id));
                     if (selected.isUnsatisfied()) {
                         throw new IllegalStateException(
-                                "Unknown outbox store '" + storeId + "' for channel '" + channelName
+                                "Unknown outbox store '" + id + "' for channel '" + channelName
                                         + "'. Available stores: "
                                         + storeFactories.stream()
                                                 .map(f -> f.getClass().getSimpleName())
@@ -299,7 +314,7 @@ public class OutboxEmitterFactory implements EmitterFactory<OutboxEmitterImpl<Ob
                         && proxy.arc_contextualInstance().getClass().isAnnotationPresent(Identifier.class));
     }
 
-    /** The store of each outbox channel, by channel name. */
+    /** The store of each outbox channel the relay can read, by channel name. Write-only channels are not listed. */
     public Map<String, OutboxStore> getStores() {
         return Map.copyOf(stores);
     }

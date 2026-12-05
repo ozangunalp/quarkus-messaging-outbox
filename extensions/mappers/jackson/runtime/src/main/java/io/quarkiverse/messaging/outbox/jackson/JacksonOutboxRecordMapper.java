@@ -62,6 +62,15 @@ public class JacksonOutboxRecordMapper implements OutboxRecordMapper {
         return record;
     }
 
+    /**
+     * {@code application/json}. Objects are serialized as JSON; {@code String} and {@code byte[]} payloads are stored
+     * as they are, so a store that requires JSON gets them unchanged and rejects them if they are not JSON.
+     */
+    @Override
+    public String contentType() {
+        return "application/json";
+    }
+
     @Override
     public Message<?> toMessage(OutboxRecord record, Type payloadType) {
         OutboxMetadata meta = OutboxMetadata.withKey(record.getMsgKey());

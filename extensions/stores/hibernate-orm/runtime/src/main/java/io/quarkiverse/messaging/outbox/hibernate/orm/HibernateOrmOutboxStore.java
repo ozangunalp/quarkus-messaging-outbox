@@ -4,7 +4,9 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 import jakarta.persistence.LockModeType;
@@ -23,19 +25,20 @@ import org.hibernate.Transaction;
 import org.jboss.logging.Logger;
 
 import io.quarkiverse.messaging.outbox.spi.ClaimRequest;
-import io.quarkiverse.messaging.outbox.spi.HoldingStore;
+import io.quarkiverse.messaging.outbox.spi.HoldingWriter;
 import io.quarkiverse.messaging.outbox.spi.LeaseLostException;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecord;
 import io.quarkiverse.messaging.outbox.spi.OutboxStats;
 import io.quarkiverse.messaging.outbox.spi.OutboxStore;
 import io.quarkiverse.messaging.outbox.spi.OutboxStoreContext;
+import io.quarkiverse.messaging.outbox.spi.OutboxWrite;
 import io.quarkiverse.messaging.outbox.store.persistence.OutboxLeaseEntity;
 import io.quarkiverse.messaging.outbox.store.persistence.OutboxRecordEntity;
 import io.quarkus.runtime.BlockingOperationControl;
 import io.smallrye.mutiny.Uni;
 import io.smallrye.mutiny.infrastructure.Infrastructure;
 
-public class HibernateOrmOutboxStore implements OutboxStore, HoldingStore {
+public class HibernateOrmOutboxStore implements OutboxStore, HoldingWriter {
 
     private static final Logger log = Logger.getLogger(HibernateOrmOutboxStore.class);
 
@@ -89,7 +92,17 @@ public class HibernateOrmOutboxStore implements OutboxStore, HoldingStore {
     }
 
     @Override
-    public Uni<Void> persist(OutboxRecord record, Runnable afterCommit) {
+    public Set<Feature> features() {
+        // The rollback handler of optimistic mode runs from the commit hook, which needs the transaction manager.
+        return transactionManager != null
+                ? EnumSet.of(Feature.COMMIT_HOOK, Feature.REMOVE_AFTER_INSERT)
+                : EnumSet.of(Feature.REMOVE_AFTER_INSERT);
+    }
+
+    @Override
+    public Uni<Void> write(OutboxWrite write) {
+        OutboxRecord record = write.record();
+        Runnable afterCommit = write.afterCommit();
         return Uni.createFrom().<Void> deferred(() -> {
             int txStatus = txRegistry.getTransactionStatus();
             if (txStatus == Status.STATUS_ACTIVE) {
@@ -483,7 +496,25 @@ public class HibernateOrmOutboxStore implements OutboxStore, HoldingStore {
     }
 
     @Override
-    public Uni<Boolean> holdLease(Duration lease, boolean acquire) {
+    public Uni<Boolean> acquireLease(Duration lease) {
+        return holdLease(lease, true);
+    }
+
+    @Override
+    public Uni<Boolean> renewLease(Duration lease) {
+        return holdLease(lease, false);
+    }
+
+    @Override
+    public Uni<Void> releaseLease() {
+        return holdLease(Duration.ZERO, false).replaceWithVoid();
+    }
+
+    /**
+     * Acquires or renews the channel lease, or gives it up when {@code lease} is zero. Acquiring clears the relay
+     * claims on the channel's pending records in the same transaction.
+     */
+    private Uni<Boolean> holdLease(Duration lease, boolean acquire) {
         return Uni.createFrom().item(() -> {
             try (StatelessSession session = sessionFactory.openStatelessSession()) {
                 Transaction tx = session.beginTransaction();
@@ -560,7 +591,7 @@ public class HibernateOrmOutboxStore implements OutboxStore, HoldingStore {
                         + " where channel = :channel and status = :status and claimedBy is not null"
                         // Holds belong to an optimistic emitter, not to a relay.
                         + " and claimedBy not like :holds")
-                .setParameter("holds", HoldingStore.HOLDER_PREFIX + "%")
+                .setParameter("holds", HoldingWriter.HOLDER_PREFIX + "%")
                 .setParameter("channel", context.getChannel())
                 .setParameter("status", OutboxRecord.STATUS_PENDING)
                 .execute();

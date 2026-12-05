@@ -3,6 +3,8 @@ package io.quarkiverse.messaging.outbox.deployment;
 import java.util.Set;
 import java.util.TreeSet;
 
+import org.eclipse.microprofile.config.Config;
+import org.eclipse.microprofile.config.ConfigProvider;
 import org.jboss.jandex.ClassInfo;
 import org.jboss.jandex.DotName;
 import org.jboss.jandex.IndexView;
@@ -10,6 +12,7 @@ import org.jboss.jandex.ParameterizedType;
 
 import io.quarkiverse.messaging.outbox.OutboxEmitter;
 import io.quarkiverse.messaging.outbox.runtime.OutboxEmitterFactory;
+import io.quarkiverse.messaging.outbox.runtime.WriteOnlyConnector;
 import io.quarkus.arc.deployment.AdditionalBeanBuildItem;
 import io.quarkus.arc.deployment.BeanDiscoveryFinishedBuildItem;
 import io.quarkus.arc.processor.InjectionPointInfo;
@@ -39,6 +42,23 @@ class MessagingOutboxProcessor {
                         io.quarkiverse.messaging.outbox.runtime.TracingOutboxMetadataConverter.class)
                 .setUnremovable()
                 .build();
+    }
+
+    /**
+     * Registers the {@code outbox-write-only} connector when a channel names it, and only then: one more connector on
+     * the class path would stop Quarkus from attaching the application's only connector to the channels that don't
+     * name one.
+     */
+    @BuildStep
+    void registerWriteOnlyConnector(BuildProducer<AdditionalBeanBuildItem> beans) {
+        Config config = ConfigProvider.getConfig();
+        for (String name : config.getPropertyNames()) {
+            if (name.startsWith("mp.messaging.outgoing.") && name.endsWith(".connector")
+                    && WriteOnlyConnector.NAME.equals(config.getOptionalValue(name, String.class).orElse(null))) {
+                beans.produce(AdditionalBeanBuildItem.unremovableOf(WriteOnlyConnector.class));
+                return;
+            }
+        }
     }
 
     @BuildStep
