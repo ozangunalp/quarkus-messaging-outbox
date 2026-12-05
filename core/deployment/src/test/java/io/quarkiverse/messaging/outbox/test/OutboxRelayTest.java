@@ -1,6 +1,7 @@
 package io.quarkiverse.messaging.outbox.test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 import java.lang.reflect.Type;
 import java.time.Clock;
@@ -272,12 +273,9 @@ public class OutboxRelayTest {
         relay.signal();
         sub.awaitItems(3, Duration.ofSeconds(5));
 
-        // Wait a bit to confirm no more arrive without acking
-        try {
-            Thread.sleep(500);
-        } catch (InterruptedException ignored) {
-        }
-        assertThat(sub.getItems().size()).isEqualTo(3);
+        // No more arrive without acking
+        await().during(Duration.ofMillis(500)).atMost(Duration.ofSeconds(2))
+                .untilAsserted(() -> assertThat(sub.getItems()).hasSize(3));
 
         // Ack one, expect one more to be emitted
         sub.getItems().get(0).ack().toCompletableFuture().join();
@@ -318,10 +316,8 @@ public class OutboxRelayTest {
         relay2.signal();
 
         // Wait for all 6 to be delivered across both relays
-        try {
-            Thread.sleep(3000);
-        } catch (InterruptedException ignored) {
-        }
+        await().atMost(Duration.ofSeconds(10))
+                .untilAsserted(() -> assertThat(sub1.getItems().size() + sub2.getItems().size()).isEqualTo(6));
 
         // Ack all messages
         sub1.getItems().forEach(m -> m.ack().toCompletableFuture().join());
@@ -482,14 +478,10 @@ public class OutboxRelayTest {
         relay.signal();
         sub.awaitItems(1, Duration.ofSeconds(5));
 
-        // Don't ack — simulate a broker outage longer than the lease duration
-        try {
-            Thread.sleep(500);
-        } catch (InterruptedException ignored) {
-        }
-
+        // Don't ack — simulate a broker outage longer than the lease duration.
         // Poll timer fires multiple times during the outage; the record must not be emitted again
-        assertThat(sub.getItems()).hasSize(1);
+        await().during(Duration.ofMillis(500)).atMost(Duration.ofSeconds(2))
+                .untilAsserted(() -> assertThat(sub.getItems()).hasSize(1));
 
         sub.getItems().get(0).ack().toCompletableFuture().join();
     }
@@ -579,7 +571,7 @@ public class OutboxRelayTest {
     // --- R14: after a lease loss, a pending retry is not emitted by this relay ---
 
     @Test
-    void r14_leaseLost_pendingRetryIsNotEmitted() throws Exception {
+    void r14_leaseLost_pendingRetryIsNotEmitted() {
         config = new OutboxConfig(100, -1, Duration.ofMillis(300), Duration.ofMinutes(1),
                 Duration.ofMillis(100), Duration.ofSeconds(30), "strict", "delete", 1024);
         store.addPending(record("msg-1"));
@@ -597,9 +589,9 @@ public class OutboxRelayTest {
 
         // Another relay takes the lease before the retry fires. The next poll notices it.
         store.setLeaseLost(true);
-        Thread.sleep(800);
 
-        assertThat(sub.getItems()).hasSize(1);
+        await().during(Duration.ofMillis(800)).atMost(Duration.ofSeconds(2))
+                .untilAsserted(() -> assertThat(sub.getItems()).hasSize(1));
     }
 
     // --- A backlog is drained without waiting for the poll timer ---

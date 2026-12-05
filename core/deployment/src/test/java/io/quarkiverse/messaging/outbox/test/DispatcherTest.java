@@ -1,6 +1,7 @@
 package io.quarkiverse.messaging.outbox.test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 import java.lang.reflect.Type;
 import java.time.Clock;
@@ -113,6 +114,11 @@ class DispatcherTest {
         timers = new ArrayList<>();
     }
 
+    /** The timers fire by hand: waits until the backoff of the record, jitter included, has passed. */
+    private static void awaitRetryDue(OutboxRecord record) {
+        await().atMost(Duration.ofSeconds(5)).until(() -> !record.getNextAttemptAt().isAfter(Instant.now()));
+    }
+
     private Dispatcher dispatcher(OrderingPolicy policy, int maxAttempts) {
         // A 500 ms backoff keeps a retry in the future long enough for the test to see it scheduled.
         OutboxConfig config = new OutboxConfig(100, maxAttempts, Duration.ofMillis(500), Duration.ofMinutes(1),
@@ -142,10 +148,11 @@ class DispatcherTest {
     }
 
     @Test
-    void strictOrdering_nackedRecordIsRetriedBeforeTheNextOne() throws Exception {
+    void strictOrdering_nackedRecordIsRetriedBeforeTheNextOne() {
         Dispatcher dispatcher = dispatcher(OrderingPolicy.STRICT, -1);
 
-        dispatcher.accept(List.of(record("m-1", null), record("m-2", null)));
+        OutboxRecord first = record("m-1", null);
+        dispatcher.accept(List.of(first, record("m-2", null)));
         downstream.getItems().get(0).nack(new RuntimeException("fail")).toCompletableFuture().join();
 
         // The retry is scheduled, and m-2 has not been sent.
@@ -153,7 +160,7 @@ class DispatcherTest {
         assertThat(source.events).containsExactly("failed m-1");
         assertThat(timers).hasSize(1);
 
-        Thread.sleep(700); // let the backoff pass, jitter included
+        awaitRetryDue(first);
         timers.get(0).run();
         assertThat(sent()).containsExactly("m-1", "m-1");
 
@@ -494,18 +501,19 @@ class DispatcherTest {
     }
 
     @Test
-    void batch_nackedRecordIsSentOnceAfterItsRetry() throws Exception {
+    void batch_nackedRecordIsSentOnceAfterItsRetry() {
         NackNthDelivery delivery = new NackNthDelivery(2);
         Dispatcher dispatcher = batchedDispatcher(OrderingPolicy.STRICT, -1, delivery);
 
-        dispatcher.accept(List.of(record("m-1", null), record("m-2", null), record("m-3", null)));
+        OutboxRecord second = record("m-2", null);
+        dispatcher.accept(List.of(record("m-1", null), second, record("m-3", null)));
 
         // m-2 is nacked: the batch [m-1] is aborted, m-1 is sent again and committed, m-2 waits for its retry.
         assertThat(delivery.sentRecords).containsExactly("m-1", "m-2", "m-1");
         assertThat(delivery.committedBatches).containsExactly(List.of("m-1"));
         assertThat(timers).hasSize(1);
 
-        Thread.sleep(700); // let the backoff pass, jitter included
+        awaitRetryDue(second);
         timers.get(0).run();
 
         // m-2 goes once, then m-3.
@@ -614,7 +622,7 @@ class DispatcherTest {
     }
 
     @Test
-    void batch_sendFailureReportedByCommitRetriesThatRecordInItsPlace() throws Exception {
+    void batch_sendFailureReportedByCommitRetriesThatRecordInItsPlace() {
         FakeBatchedDelivery delivery = new FakeBatchedDelivery();
         OutboxRecord r1 = record("m-1", null);
         OutboxRecord r2 = record("m-2", null);
@@ -634,7 +642,7 @@ class DispatcherTest {
         assertThat(delivery.committedBatches).containsExactly(List.of("m-1"));
         assertThat(timers).hasSize(1);
 
-        Thread.sleep(700); // let the backoff pass, jitter included
+        awaitRetryDue(r2);
         timers.get(0).run();
 
         assertThat(delivery.sentRecords).containsExactly("m-1", "m-2", "m-3", "m-1", "m-2", "m-3");

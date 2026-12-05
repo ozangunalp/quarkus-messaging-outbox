@@ -177,15 +177,9 @@ public class HibernateOrmStoreTest {
         store.claim(new ClaimRequest(1, Duration.ofMillis(1), true, Set.of()))
                 .await().indefinitely();
 
-        try {
-            Thread.sleep(50);
-        } catch (InterruptedException ignored) {
-        }
-
-        List<OutboxRecord> reclaimed = store.claim(
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(store.claim(
                 new ClaimRequest(10, Duration.ofSeconds(30), true, Set.of()))
-                .await().indefinitely();
-        assertThat(reclaimed).hasSize(1);
+                .await().indefinitely()).hasSize(1));
     }
 
     // --- S8: retry → not claimable before next attempt time ---
@@ -380,11 +374,8 @@ public class HibernateOrmStoreTest {
                 new ClaimRequest(1, Duration.ofSeconds(30), true, Set.of()))
                 .await().indefinitely();
 
-        // Wait for relay-1's lease to expire
-        Thread.sleep(50);
-
-        // relay-2 takes over the lease
-        store2.holdLease(Duration.ofSeconds(30)).await().indefinitely();
+        // relay-2 takes over the lease once relay-1's has expired
+        awaitTakeOver(store2, false);
 
         // relay-1 tries to deliver → should fail with LeaseLostException
         try {
@@ -407,13 +398,11 @@ public class HibernateOrmStoreTest {
         service.persistInTransaction(store1, "msg-2");
         service.persistInTransaction(store1, "msg-3");
 
-        // relay-1 acquires a short lease and claims records. Long enough to still hold when relay-2 tries, on a
-        // slow database too.
+        // relay-1 acquires a short lease and claims records
         store1.holdLease(Duration.ofSeconds(1)).await().indefinitely();
         List<OutboxRecord> claimed1 = store1.claim(
                 new ClaimRequest(10, Duration.ofSeconds(1), true, Set.of()))
                 .await().indefinitely();
-        Instant claimsExpire = Instant.now().plusSeconds(1);
         assertThat(claimed1).hasSize(3);
 
         // relay-2 cannot claim while relay-1's lease is active
@@ -425,10 +414,9 @@ public class HibernateOrmStoreTest {
                 new ClaimRequest(10, Duration.ofSeconds(30), true, Set.of()))
                 .await().indefinitely()).isInstanceOf(LeaseLostException.class);
 
-        // relay-2 takes over the lease once relay-1's has expired, then waits for the claims to expire too
-        await().atMost(Duration.ofSeconds(5))
-                .until(() -> store2.holdLease(Duration.ofSeconds(30)).await().indefinitely());
-        await().atMost(Duration.ofSeconds(5)).until(() -> Instant.now().isAfter(claimsExpire));
+        // relay-2 takes over the lease once relay-1's has expired, and its claims with it
+        awaitTakeOver(store2, false);
+        await().atMost(Duration.ofSeconds(5)).until(() -> service.allClaimsExpired());
 
         // relay-2 claims the expired records
         List<OutboxRecord> claimed2After = store2.claim(
@@ -498,11 +486,10 @@ public class HibernateOrmStoreTest {
         List<OutboxRecord> claimed = store1.claim(
                 new ClaimRequest(1, Duration.ofSeconds(30), true, Set.of()))
                 .await().indefinitely();
-        Thread.sleep(50);
         OutboxRecord record = claimed.get(0);
 
         // relay-2 takes over
-        store2.holdLease(Duration.ofSeconds(30)).await().indefinitely();
+        awaitTakeOver(store2, false);
 
         // Every write by relay-1 should fail
         assertLeaseLost(() -> store1.delivered(record, false).await().indefinitely());
@@ -602,8 +589,14 @@ public class HibernateOrmStoreTest {
         assertThat(raceForLease(owners, Duration.ofMillis(200))).isEqualTo(1);
 
         // The lease has expired: every owner tries to take it over.
-        Thread.sleep(400);
+        await().atMost(Duration.ofSeconds(5)).until(() -> service.leaseExpired());
         assertThat(raceForLease(owners, Duration.ofSeconds(30))).isEqualTo(1);
+    }
+
+    /** Waits for the current lease to expire, and takes it over. */
+    private static void awaitTakeOver(OutboxStore store, boolean acquire) {
+        await().atMost(Duration.ofSeconds(5))
+                .until(() -> store.holdLease(Duration.ofSeconds(30), acquire).await().indefinitely());
     }
 
     /** Calls holdLease on every store at the same moment, and returns how many got the lease. */
@@ -714,8 +707,7 @@ public class HibernateOrmStoreTest {
         assertThat(first).extracting(r -> new String(r.getPayload())).containsExactly("m-0", "m-1", "m-2", "m-3", "m-4");
 
         // relay-a stops renewing, as if it crashed: its lease expires, its claims do not.
-        Thread.sleep(300);
-        assertThat(b.holdLease(Duration.ofSeconds(30), true).await().indefinitely()).isTrue();
+        awaitTakeOver(b, true);
 
         assertThatThrownBy(() -> a.claim(new ClaimRequest(5, Duration.ofSeconds(30), false, Set.of()))
                 .await().indefinitely()).isInstanceOf(LeaseLostException.class);
@@ -889,6 +881,22 @@ public class HibernateOrmStoreTest {
             OutboxStoreContext context = new OutboxStoreContext("test-channel", null, relayId);
             return new HibernateOrmOutboxStore(sessionFactory, txRegistry, context,
                     java.time.Clock.systemUTC(), true);
+        }
+
+        @Transactional
+        public boolean leaseExpired() {
+            return sessionFactory.getCurrentSession()
+                    .createQuery("select count(*) from OutboxLeaseEntity where expiresAt >= :now", Long.class)
+                    .setParameter("now", Instant.now())
+                    .getSingleResult() == 0;
+        }
+
+        @Transactional
+        public boolean allClaimsExpired() {
+            return sessionFactory.getCurrentSession()
+                    .createQuery("select count(*) from OutboxRecordEntity where claimedUntil >= :now", Long.class)
+                    .setParameter("now", Instant.now())
+                    .getSingleResult() == 0;
         }
 
         @Transactional
