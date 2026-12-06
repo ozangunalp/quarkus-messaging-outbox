@@ -22,6 +22,7 @@
         <module>rabbitmq</module>
         <module>debezium-cdc</module>
         <module>kafka-exactly-once</module>
+        <module>tandem</module>
     </modules>
 
     <profiles>

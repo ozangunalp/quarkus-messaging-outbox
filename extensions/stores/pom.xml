@@ -19,5 +19,6 @@
         <module>hibernate-orm</module>
         <module>hibernate-reactive</module>
         <module>jdbc</module>
+        <module>tandem</module>
     </modules>
 </project>

@@ -1,0 +1,12 @@
+name: Quarkus Messaging Outbox - Tandem
+description: Writes outbox records as Tandem rows, which Tandem's relay publishes
+metadata:
+  keywords:
+    - messaging
+    - messaging-outbox
+    - tandem
+    - outbox
+  categories:
+    - "messaging"
+  status: "experimental"
+  unlisted: true

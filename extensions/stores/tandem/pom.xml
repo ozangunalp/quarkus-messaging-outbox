@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>io.quarkiverse.messaging.outbox</groupId>
+        <artifactId>quarkus-messaging-outbox-stores</artifactId>
+        <version>999-SNAPSHOT</version>
+    </parent>
+    <artifactId>quarkus-messaging-outbox-tandem-parent</artifactId>
+    <packaging>pom</packaging>
+    <name>Quarkus Messaging Outbox - Tandem</name>
+    <properties>
+        <!-- Tandem's write side: github.com/alirux/tandem-transactional-outbox-kafka. Not managed by the Quarkus BOM. -->
+        <tandem.version>1.0.0-rc.3</tandem.version>
+    </properties>
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>com.codingful</groupId>
+                <artifactId>tandem-jdbc</artifactId>
+                <version>${tandem.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.codingful</groupId>
+                <artifactId>tandem-core</artifactId>
+                <version>${tandem.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+    <modules>
+        <module>runtime</module>
+        <module>deployment</module>
+    </modules>
+</project>

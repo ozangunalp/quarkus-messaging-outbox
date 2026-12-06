@@ -429,7 +429,7 @@ mp.messaging.outgoing.orders.outbox.locked-write=false
 
 * *Default or explicit:* an explicit `locked-write=true` fails startup when its lock can't be set up, for example a missing lock table or a missing Oracle grant. The default doesn't fail startup: such a channel runs unlocked and startup logs a warning that says why. Set `locked-write=true` to make it fail instead, or `false` to silence it.
 * *What waits:* only writers of the same scope. Other keys, and records without a key under `ordering=key`, don't lock. Under `strict`, every writer of the channel waits for the others, and startup logs a warning: use it only when the channel's write rate is low.
-* *Stores:* the Hibernate ORM, Hibernate Reactive and JDBC stores take the same lock, so writers of different stores, or of different applications, on one database exclude each other. A custom store declares `LOCKED_WRITE` to support it (see <<custom-stores>>).
+* *Stores:* the Hibernate ORM, Hibernate Reactive and JDBC stores take the same lock, so writers of different stores, or of different applications, on one database exclude each other. Tandem maps the setting to its own lock (see <<tandem>>). A custom store declares `LOCKED_WRITE` to support it (see <<custom-stores>>).
 * *Refused at startup:* `locked-write=true` with `ordering=none`, which keeps no order, and with a store that does not declare `LOCKED_WRITE`. The default doesn't apply to such a store.
 * *Upgrading:* `key` channels on MySQL, MariaDB, or any database without a native lock now use the lock table. Applications whose schema the store doesn't create add it with their migrations (see <<lock-table>>). Until they do, those channels run unlocked with a warning.
 * *Deadlocks:* a transaction that writes several keys takes several locks. Two transactions that write the same keys in a different order can deadlock; the database aborts one of them. Write the keys in a stable order, or retry.
@@ -659,6 +659,46 @@ mp.messaging.outgoing.orders.outbox.datasource=orders
 * A `HoldingWriter` can write held records, which optimistic mode needs.
 
 A writer declares what else it supports through `features()`. Startup fails when a setting needs a feature the store does not declare: `COMMIT_HOOK` for an optimistic `rollback-handler`, `REMOVE_AFTER_INSERT` for `remove-after-insert`, `LOCKED_WRITE` for `locked-write` (see <<locked-writes>>). A SQL store can take the lock with the `quarkus-messaging-outbox-store-sql` library, which the bundled stores use: `KeyLock.choose` picks the lock for the channel's setting and database, and `KeyLockSetup` prepares the table and runs the startup check. A writer that declares `ASSIGNS_ID` gets records without an ID, refuses an ID set with `OutboxMetadata.withId`, and needs the relay disabled.
+
+[[tandem]]
+=== Tandem (experimental)
+
+The `quarkus-messaging-outbox-tandem` module writes each record as a row of https://github.com/alirux/tandem-transactional-outbox-kafka[Tandem]'s `tandem_outbox` table, in the caller's JTA transaction. Tandem's relay publishes the rows, with its own ordering, retries and Admin API. This extension's relay never reads them.
+
+[source,properties]
+----
+mp.messaging.outgoing.orders.connector=outbox-write-only
+mp.messaging.outgoing.orders.outbox.store=tandem
+mp.messaging.outgoing.orders.outbox.tandem.aggregate-type=Order
+----
+
+* *Requirements:* PostgreSQL, an Agroal datasource with JTA, and a JSON payload mapper such as the Jackson one: the `payload` column is `jsonb`. The application applies Tandem's schema itself, as with Tandem's own write side.
+* *The row:*
+** `aggregate_id` is the message's key. A message without a key gets a random one, and no sequence number.
+** `aggregate_type` is `outbox.tandem.aggregate-type`, the channel name by default.
+** `type` is `outbox.tandem.type`, unset by default.
+** The row id is Tandem's identity column: the emitter assigns no outbox ID.
+* *Locked writes:* `outbox.locked-write`, on by default for Tandem channels whatever their ordering. A keyed send takes Tandem's advisory lock on the key before the insert, so two transactions writing the same key commit in the order they wrote. Set `outbox.locked-write=false` when the application already serializes writers to an aggregate. Tandem's lock is its own: a Tandem writer and a writer of another store don't exclude each other.
+* *Per message:* `TandemMetadata` overrides the aggregate type, the type and the locked write, and sets a sequence number:
++
+[source,java]
+----
+orders.sendMessage(Message.of(event)
+        .addMetadata(OutboxMetadata.withKey(order.id()))
+        .addMetadata(TandemMetadata.withSeq(order.version())));
+----
+* *Connector metadata:*
+** Kafka record headers, AMQP application properties and RabbitMQ headers become row headers, as strings.
+** An AMQP or RabbitMQ correlation id becomes the `correlation-id` header, which fills Tandem's `correlation_id` column.
+** A Kafka key, an AMQP group id or a RabbitMQ routing key must equal the message's key.
+** Tandem's relay picks the destination and the message properties, so the send fails on anything else: a topic, partition, address, exchange or timestamp, a TTL or priority, a header that isn't UTF-8, or a header named `ce_*`, `cloudEvents_*` or `tandem-*`.
+* *Application-wide settings:* they use Tandem's own keys.
+** `tandem.outbox.datasource` names the datasource; the default one is used if unset.
+** `tandem.outbox.bucket-count` is `256` by default. Startup fails if it differs from the count stored in `tandem_meta`.
+** `tandem.outbox.wakeup` is `none` or `pg-notify`.
+* *Refused at startup:* the relay settings, optimistic mode and `remove-after-insert`, since Tandem's relay owns delivery.
+
+A Tandem channel and a channel of another store can write in the same transaction: both rows commit, or neither.
 
 [[schema]]
 === Database schema
