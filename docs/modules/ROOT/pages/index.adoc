@@ -49,6 +49,8 @@ That's it. The following extensions activate automatically:
 | RabbitMQ connector | `quarkus-messaging-rabbitmq`
 | PostgreSQL module of <<locked-writes>> | `quarkus-jdbc-postgresql`
 | MySQL module of <<locked-writes>> | `quarkus-jdbc-mysql`
+| SQL Server module of <<locked-writes>> | `quarkus-jdbc-mssql`
+| Oracle module of <<locked-writes>> | `quarkus-jdbc-oracle`
 |===
 
 Applications that don't use Hibernate add the JDBC store themselves, `quarkus-messaging-outbox-jdbc` (see <<jdbc-store>>).
@@ -434,9 +436,22 @@ mp.messaging.outgoing.orders.outbox.locked-write=true
 | Database | Native lock | Module
 
 | PostgreSQL | `pg_advisory_xact_lock` | `quarkus-messaging-outbox-store-postgresql`
+| SQL Server | `sp_getapplock`, owned by the transaction | `quarkus-messaging-outbox-store-mssql`, which also brings the lock table's SQL Server syntax
+| Oracle | `DBMS_LOCK.REQUEST`, released at commit | `quarkus-messaging-outbox-store-oracle`
 | MySQL, MariaDB | none: the lock table | `quarkus-messaging-outbox-store-mysql`, for the table's `InnoDB` engine
 | Other databases | none: the lock table | -
 |===
+
+Oracle's lock needs `EXECUTE` on `SYS.DBMS_LOCK`, which isn't granted by default. Without it, startup fails and names the grant:
+
+[source,sql]
+----
+grant execute on sys.dbms_lock to <the datasource's user>;
+----
+
+Oracle's user locks take numeric ids, from 0 to 1073741823. Other code of the application that requests `DBMS_LOCK` locks by number shares that range: a collision only makes unrelated work wait.
+
+The SQL Server and Oracle modules are tested with the Hibernate ORM store, the only store that supports those databases.
 
 A module installs itself with the Quarkus JDBC driver of its database. A Hibernate Reactive application has no JDBC driver: it adds the module itself, and declares the Hibernate Reactive store too, which then no longer activates on its own:
 
@@ -473,6 +488,22 @@ set session cte_max_recursion_depth = 4096;
 insert into outbox_key_lock (slot)
     with recursive slots (slot) as (select 0 union all select slot + 1 from slots where slot < 4095)
     select slot from slots;
+----
+
+.SQL Server
+[source,sql]
+----
+create table outbox_key_lock (slot integer not null, primary key (slot));
+insert into outbox_key_lock (slot)
+    select top (4096) row_number() over (order by (select null)) - 1
+    from sys.all_objects a cross join sys.all_objects b;
+----
+
+.Oracle
+[source,sql]
+----
+create table outbox_key_lock (slot integer not null, primary key (slot));
+insert into outbox_key_lock (slot) select level - 1 from dual connect by level <= 4096;
 ----
 
 Startup fails when the table is missing, and inserts the missing rows when it can.

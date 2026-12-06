@@ -33,6 +33,7 @@ import io.agroal.api.AgroalDataSource;
 import io.quarkiverse.messaging.outbox.OutboxEmitter;
 import io.quarkiverse.messaging.outbox.store.sql.DatabaseKinds;
 import io.quarkiverse.messaging.outbox.store.sql.KeyLock;
+import io.quarkiverse.messaging.outbox.store.sql.KeyLockProbe;
 import io.quarkiverse.messaging.outbox.store.sql.KeyLockSetup;
 import io.quarkiverse.messaging.outbox.store.sql.LockKeys;
 import io.quarkiverse.messaging.outbox.store.sql.LockStatement;
@@ -43,8 +44,8 @@ import io.quarkus.test.QuarkusExtensionTest;
 /**
  * Locked writes on the Hibernate ORM store: a writer of a locked scope waits until the transaction holding it ends, so
  * per scope, {@code seq} order is commit order. The lock runs on the session's connection, through
- * {@code Session.doWork}. Runs on PostgreSQL, with the advisory lock and the lock table, and on MySQL through
- * {@code integration-tests/hibernate-orm-mysql}, with the lock table, which the schema strategy creates.
+ * {@code Session.doWork}. Runs on PostgreSQL, with the advisory lock and the lock table, and on MySQL, SQL Server and
+ * Oracle through {@code integration-tests/hibernate-orm-<db>}. The schema strategy creates the lock table.
  */
 public class HibernateOrmLockedWriteTest {
 
@@ -214,27 +215,34 @@ public class HibernateOrmLockedWriteTest {
     @Test
     void theDatabaseLockIsUsed() throws Exception {
         Hold first = hold(KEY, "k", "first");
-        if (writers.dbKind().equals(DatabaseKinds.POSTGRESQL)) {
+        String dbKind = writers.dbKind();
+        KeyLock lock = KeyLock.choose(KEY, "auto", dbKind, writers.databases(), "outbox_key_lock");
+        if (dbKind.equals(DatabaseKinds.POSTGRESQL)) {
             // The advisory lock in its two-int form: objsubid 2.
             assertThat(writers.count("select count(*) from pg_locks where locktype = 'advisory' and objsubid = 2"))
                     .isEqualTo(1);
-        } else {
+        } else if (!lock.isNative()) {
             assertThat(writers.lockTableRows()).isEqualTo(LockKeys.SLOTS);
         }
+        // Whatever the lock, another connection can't take it on the held key, and can on another key.
+        assertThat(lock.isNative()).isEqualTo(DatabaseKinds.hasNativeLock(dbKind));
+        assertThat(writers.canTake(lock, LockKeys.hash(KEY, "k"))).isFalse();
+        assertThat(writers.canTake(lock, LockKeys.hash(KEY, "other"))).isTrue();
         first.release();
     }
 
     @Test
     void theStartupCheckRefusesALockThatDoesNotExclude() {
+        String one = writers.dbKind().equals(DatabaseKinds.ORACLE) ? "select 1 from dual" : "select 1";
         NativeKeyLock fake = new NativeKeyLock() {
             @Override
             public LockStatement lock(long hash) {
-                return new LockStatement("select 1");
+                return new LockStatement(one);
             }
 
             @Override
             public LockStatement tryLock(long hash) {
-                return new LockStatement("select 1");
+                return new LockStatement(one);
             }
 
             @Override
@@ -397,11 +405,13 @@ public class HibernateOrmLockedWriteTest {
             }
         }
 
+        /** The committed payloads of a channel. On SQL Server, without waiting for uncommitted rows, as the relay. */
         public List<String> payloadsInSeqOrder(String channel) {
+            String hint = dbKind().equals(DatabaseKinds.MSSQL) ? " with (readpast)" : "";
             List<String> payloads = new ArrayList<>();
             try (Connection connection = dataSource.getConnection();
                     PreparedStatement statement = connection.prepareStatement(
-                            "select payload from outbox_record where channel = ? order by seq")) {
+                            "select payload from outbox_record" + hint + " where channel = ? order by seq")) {
                 statement.setString(1, channel);
                 try (ResultSet rs = statement.executeQuery()) {
                     while (rs.next()) {
@@ -412,6 +422,32 @@ public class HibernateOrmLockedWriteTest {
                 throw new IllegalStateException(e);
             }
             return payloads;
+        }
+
+        /** Whether a connection of its own can take the lock on a key now, without waiting. Rolls back. */
+        public boolean canTake(KeyLock lock, long hash) {
+            LockStatement tryLock = lock.tryLock(hash);
+            try (Connection connection = dataSource.getConnection()) {
+                connection.setAutoCommit(false);
+                try (PreparedStatement statement = connection.prepareStatement(tryLock.sql())) {
+                    for (int i = 0; i < tryLock.parameters().size(); i++) {
+                        statement.setObject(i + 1, tryLock.parameters().get(i));
+                    }
+                    if (tryLock.call()) {
+                        statement.execute();
+                        return true;
+                    }
+                    try (ResultSet rs = statement.executeQuery()) {
+                        return KeyLockProbe.granted(rs.next() ? rs.getObject(1) : null);
+                    }
+                } catch (SQLException refused) {
+                    return false;
+                } finally {
+                    connection.rollback();
+                }
+            } catch (SQLException e) {
+                throw new IllegalStateException(e);
+            }
         }
 
         public long lockTableRows() {

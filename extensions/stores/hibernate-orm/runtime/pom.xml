@@ -56,6 +56,8 @@
                             <conditionalDependencies>
                                 <artifact>${project.groupId}:quarkus-messaging-outbox-store-postgresql:${project.version}</artifact>
                                 <artifact>${project.groupId}:quarkus-messaging-outbox-store-mysql:${project.version}</artifact>
+                                <artifact>${project.groupId}:quarkus-messaging-outbox-store-mssql:${project.version}</artifact>
+                                <artifact>${project.groupId}:quarkus-messaging-outbox-store-oracle:${project.version}</artifact>
                             </conditionalDependencies>
                             <!-- Hibernate ORM as well as JTA: an application on the JDBC store has JTA but no Hibernate -->
                             <dependencyCondition>

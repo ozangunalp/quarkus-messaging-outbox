@@ -78,7 +78,7 @@ public final class KeyLockSetup {
                 excludes = KeyLockProbe.excludes(a, b, lock);
             } catch (SQLException e) {
                 throw new IllegalStateException("Channel '" + channel + "' cannot take " + lock.description()
-                        + " on " + where + ": " + e.getMessage(), e);
+                        + " on " + where + ": " + e.getMessage() + lock.requirements(), e);
             }
         }
         if (!excludes) {

@@ -101,6 +101,14 @@ public final class KeyLock {
         return nativeLock != null ? nativeLock.description() : "the lock table " + table;
     }
 
+    /**
+     * Why the lock may not be taken, for a startup that cannot take it: the native lock's
+     * {@linkplain NativeKeyLock#requirements() requirements}, prefixed with {@code ". "}, or an empty string.
+     */
+    public String requirements() {
+        return nativeLock == null || nativeLock.requirements().isEmpty() ? "" : ". " + nativeLock.requirements();
+    }
+
     /** Why {@code auto} fell back to the lock table on a database with a native lock, to log at startup. */
     public Optional<String> warning() {
         return Optional.ofNullable(warning);
@@ -131,23 +139,45 @@ public final class KeyLock {
 
     /** Takes the lock on a JDBC connection, in its current transaction. */
     public void lock(Connection connection, long hash) throws SQLException {
-        try (ResultSet rs = query(connection, lock(hash))) {
+        LockStatement statement = lock(hash);
+        if (statement.call()) {
+            call(connection, statement);
+            return;
+        }
+        try (ResultSet rs = query(connection, statement)) {
             if (!rs.next()) {
                 throw new SQLException(notGranted(hash));
             }
         }
     }
 
-    /** Runs a statement on a JDBC connection. The caller closes the result set, which closes the statement. */
+    /** Runs a query on a JDBC connection. The caller closes the result set, which closes the statement. */
     static ResultSet query(Connection connection, LockStatement statement) throws SQLException {
+        PreparedStatement prepared = prepare(connection, statement);
+        try {
+            prepared.closeOnCompletion();
+            return prepared.executeQuery();
+        } catch (SQLException | RuntimeException e) {
+            prepared.close();
+            throw e;
+        }
+    }
+
+    /** Runs a call on a JDBC connection: it fails when the lock isn't granted. */
+    static void call(Connection connection, LockStatement statement) throws SQLException {
+        try (PreparedStatement prepared = prepare(connection, statement)) {
+            prepared.execute();
+        }
+    }
+
+    private static PreparedStatement prepare(Connection connection, LockStatement statement) throws SQLException {
         PreparedStatement prepared = connection.prepareStatement(statement.sql());
         try {
             List<Object> parameters = statement.parameters();
             for (int i = 0; i < parameters.size(); i++) {
                 prepared.setObject(i + 1, parameters.get(i));
             }
-            prepared.closeOnCompletion();
-            return prepared.executeQuery();
+            return prepared;
         } catch (SQLException | RuntimeException e) {
             prepared.close();
             throw e;

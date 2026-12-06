@@ -11,4 +11,12 @@ public interface NativeKeyLock {
 
     /** The lock, for the startup log, for example {@code pg_advisory_xact_lock}. */
     String description();
+
+    /**
+     * What the lock needs that a database may not grant by default, for the message of a startup that cannot take it,
+     * for example {@code It needs EXECUTE on SYS.DBMS_LOCK}. Empty when it needs nothing.
+     */
+    default String requirements() {
+        return "";
+    }
 }

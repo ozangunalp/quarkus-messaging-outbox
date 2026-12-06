@@ -70,6 +70,7 @@ class KeyLockTest {
         assertThat(mysql.tryLock(1).sql()).endsWith("for update nowait");
 
         KeyLock unknown = KeyLock.choose("orders", "auto", "db2", List.of(), "locks");
+        assertThat(unknown.requirements()).isEmpty();
         assertThat(unknown.isNative()).isFalse();
         assertThat(unknown.warning()).isEmpty();
         assertThat(unknown.createTable()).containsExactly(
@@ -107,6 +108,24 @@ class KeyLockTest {
         assertThat(DatabaseKinds.fromDbKind("pgsql")).isEqualTo("postgresql");
         assertThat(DatabaseKinds.fromDbKind("MySQL")).isEqualTo("mysql");
         assertThat(DatabaseKinds.fromDbKind("sqlserver")).isEqualTo("mssql");
+    }
+
+    @Test
+    void sqlServerAndOracleHaveNativeLocksInTheirModules() {
+        KeyLock mssql = KeyLock.choose("orders", "auto", "mssql", List.of(POSTGRESQL), "outbox_key_lock");
+        assertThat(mssql.isNative()).isFalse();
+        assertThat(mssql.warning()).hasValueSatisfying(w -> assertThat(w).contains("quarkus-messaging-outbox-store-mssql"));
+        assertThatThrownBy(() -> KeyLock.choose("orders", "native", "oracle", List.of(), "t"))
+                .hasMessageContaining("quarkus-messaging-outbox-store-oracle is not installed");
+    }
+
+    @Test
+    void callsAreRunWithExecute() {
+        assertThat(new LockStatement("select 1").call()).isFalse();
+        LockStatement call = LockStatement.call("begin x(?); end;", 7);
+        assertThat(call.call()).isTrue();
+        assertThat(call.parameters()).containsExactly(7);
+        assertThat(call.numberedSql()).isEqualTo("begin x(?1); end;");
     }
 
     @Test

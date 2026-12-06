@@ -132,9 +132,13 @@ final class ReactiveKeyLockSetup {
     private static Uni<Boolean> excludes(Mutiny.SessionFactory sf, KeyLock lock, String channel, String where) {
         return withSession(sf, a -> withSession(sf, b -> a.withTransaction(txA -> {
             txA.markForRollback();
-            return HibernateReactiveOutboxStore.nativeQuery(a, lock.lock(LockKeys.PROBE)).getResultList()
+            LockStatement lockA = lock.lock(LockKeys.PROBE);
+            Uni<List<Object>> taken = lockA.call()
+                    ? HibernateReactiveOutboxStore.nativeQuery(a, lockA).executeUpdate().replaceWith(List.<Object> of(1))
+                    : HibernateReactiveOutboxStore.nativeQuery(a, lockA).getResultList();
+            return taken
                     .onFailure().transform(e -> new IllegalStateException("Channel '" + channel + "' cannot take "
-                            + lock.description() + " on " + where + ": " + e.getMessage(), e))
+                            + lock.description() + " on " + where + ": " + e.getMessage() + lock.requirements(), e))
                     .chain(granted -> granted.isEmpty()
                             ? Uni.createFrom().failure(new IllegalStateException(lock.notGranted(LockKeys.PROBE)))
                             : b.withTransaction(txB -> {
@@ -145,6 +149,10 @@ final class ReactiveKeyLockSetup {
     }
 
     private static Uni<Boolean> tryLock(Mutiny.StatelessSession session, LockStatement statement) {
+        if (statement.call()) {
+            // Refused when it fails, which the caller recovers as refused.
+            return HibernateReactiveOutboxStore.nativeQuery(session, statement).executeUpdate().replaceWith(false);
+        }
         return HibernateReactiveOutboxStore.nativeQuery(session, statement).getResultList()
                 .map(rows -> !KeyLockProbe.granted(rows.isEmpty() ? null : rows.get(0)));
     }

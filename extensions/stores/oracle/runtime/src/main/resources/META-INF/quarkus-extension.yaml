@@ -1,0 +1,12 @@
+name: Quarkus Messaging Outbox - Store Oracle
+description: "Oracle support for the SQL stores of Quarkus Messaging Outbox: the DBMS_LOCK lock of locked writes"
+metadata:
+  keywords:
+    - messaging
+    - messaging-outbox
+    - oracle
+    - outbox
+  categories:
+    - "messaging"
+  status: "experimental"
+  unlisted: true

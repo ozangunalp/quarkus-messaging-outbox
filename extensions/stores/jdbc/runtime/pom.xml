@@ -44,6 +44,8 @@
                             <conditionalDependencies>
                                 <artifact>${project.groupId}:quarkus-messaging-outbox-store-postgresql:${project.version}</artifact>
                                 <artifact>${project.groupId}:quarkus-messaging-outbox-store-mysql:${project.version}</artifact>
+                                <artifact>${project.groupId}:quarkus-messaging-outbox-store-mssql:${project.version}</artifact>
+                                <artifact>${project.groupId}:quarkus-messaging-outbox-store-oracle:${project.version}</artifact>
                             </conditionalDependencies>
                         </configuration>
                     </execution>

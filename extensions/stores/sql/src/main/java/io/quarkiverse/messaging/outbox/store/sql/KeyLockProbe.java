@@ -27,7 +27,16 @@ public final class KeyLockProbe {
         b.setAutoCommit(false);
         try {
             lock.lock(a, LockKeys.PROBE);
-            try (ResultSet rs = KeyLock.query(b, lock.tryLock(LockKeys.PROBE))) {
+            LockStatement tryLock = lock.tryLock(LockKeys.PROBE);
+            if (tryLock.call()) {
+                try {
+                    KeyLock.call(b, tryLock);
+                    return false;
+                } catch (SQLException refused) {
+                    return true;
+                }
+            }
+            try (ResultSet rs = KeyLock.query(b, tryLock)) {
                 return !granted(rs.next() ? rs.getObject(1) : null);
             } catch (SQLException refused) {
                 // Lock not available (NOWAIT), or a lock timeout: refused.

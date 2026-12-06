@@ -196,7 +196,11 @@ public class HibernateReactiveOutboxStore implements OutboxStore, HoldingWriter 
             return Uni.createFrom().voidItem();
         }
         long hash = LockKeys.hash(context.getChannel(), scope);
-        return nativeQuery(session, keyLock.lock(hash)).getResultList()
+        LockStatement statement = keyLock.lock(hash);
+        if (statement.call()) {
+            return nativeQuery(session, statement).executeUpdate().replaceWithVoid();
+        }
+        return nativeQuery(session, statement).getResultList()
                 .chain(rows -> rows.isEmpty()
                         ? Uni.createFrom().failure(new IllegalStateException(keyLock.notGranted(hash)))
                         : Uni.createFrom().voidItem());

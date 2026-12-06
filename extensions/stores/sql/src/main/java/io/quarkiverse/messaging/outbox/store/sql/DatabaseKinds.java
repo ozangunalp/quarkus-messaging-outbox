@@ -19,10 +19,12 @@ public final class DatabaseKinds {
     /** The database modules, by {@code db-kind}. */
     private static final Map<String, String> MODULES = Map.of(
             POSTGRESQL, "quarkus-messaging-outbox-store-postgresql",
-            MYSQL, "quarkus-messaging-outbox-store-mysql");
+            MYSQL, "quarkus-messaging-outbox-store-mysql",
+            MSSQL, "quarkus-messaging-outbox-store-mssql",
+            ORACLE, "quarkus-messaging-outbox-store-oracle");
 
     /** The databases whose module brings a native lock. */
-    private static final Set<String> NATIVE_LOCKS = Set.of(POSTGRESQL);
+    private static final Set<String> NATIVE_LOCKS = Set.of(POSTGRESQL, MSSQL, ORACLE);
 
     private static final Map<String, String> NAMES = Map.of(
             POSTGRESQL, "PostgreSQL", MYSQL, "MySQL", MARIADB, "MariaDB", MSSQL, "SQL Server", ORACLE, "Oracle",
