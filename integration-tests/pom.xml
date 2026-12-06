@@ -14,6 +14,8 @@
     <modules>
         <module>orm</module>
         <module>hibernate-orm-mysql</module>
+        <module>jdbc-hibernate-orm</module>
+        <module>jdbc-mysql</module>
         <module>debezium-source</module>
         <module>debezium-source-mysql</module>
         <module>reactive</module>

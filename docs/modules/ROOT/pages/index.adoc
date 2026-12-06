@@ -49,6 +49,8 @@ That's it. The following extensions activate automatically:
 | RabbitMQ connector | `quarkus-messaging-rabbitmq`
 |===
 
+Applications that don't use Hibernate add the JDBC store themselves, `quarkus-messaging-outbox-jdbc` (see <<jdbc-store>>).
+
 For example, a Kafka application with Hibernate ORM only needs:
 
 [source,xml,subs=attributes+]
@@ -495,6 +497,33 @@ Without a transaction, `send` fails with `No active transaction`, unless `requir
 * `@Transactional` support for reactive code is a preview feature of Quarkus.
 ====
 
+[[jdbc-store]]
+=== JDBC (experimental)
+
+The JDBC store writes and relays records with plain JDBC, on an Agroal datasource and Narayana JTA, without Hibernate. Use it in applications that access the database with JDBC, jOOQ or MyBatis, or to keep Hibernate out of the outbox.
+
+[source,xml]
+----
+<dependency>
+    <groupId>io.quarkiverse.messaging.outbox</groupId>
+    <artifactId>quarkus-messaging-outbox-jdbc</artifactId>
+</dependency>
+----
+
+* *Default store.* It is the default store when neither Hibernate store is installed. Next to a Hibernate store, that store stays the default, and a channel selects the JDBC store with `outbox.store=jdbc`.
+* *Transactions.* `send` writes the record in the caller's JTA transaction: the datasource enlists the connection, and hands the same connection to everything else that uses the datasource in that transaction, Hibernate ORM included. The record commits or rolls back with the rest. Optimistic mode, its commit hook and `rollback-handler` work as with the Hibernate ORM store, and so do `require-transaction` and `remove-after-insert`. The relay's operations run in short local transactions of their own.
+* *Datasource.* `outbox.datasource` names the datasource of a channel. Without it, the store uses the default datasource.
+* *Databases.* PostgreSQL and MySQL 8.4 and later. The store reads the database from the connection at startup, and startup fails on any other database. Use the Hibernate ORM store for those.
+* *Tables.* The store uses the same tables as the Hibernate stores, and writes the same values: a record written by one store can be relayed by another, so an application can switch stores without migrating its data. At startup, the store checks that the tables have every column it uses, and fails with the database's error otherwise. Create them with the scripts in <<schema>>, or set `quarkus.messaging-outbox.jdbc.create-tables=true` to have the store run the script for your database when the record table is missing, for development and tests.
+
+[source,properties]
+----
+%dev.quarkus.messaging-outbox.jdbc.create-tables=true
+%test.quarkus.messaging-outbox.jdbc.create-tables=true
+mp.messaging.outgoing.orders.connector=smallrye-kafka
+mp.messaging.outgoing.orders.outbox.datasource=orders
+----
+
 [[custom-stores]]
 === Custom stores
 
@@ -531,6 +560,8 @@ include::{examples-dir}/ddl/mysql.sql[]
 ----
 
 The Hibernate Reactive store uses the same tables. Flyway and Liquibase need a JDBC datasource next to the reactive one.
+
+The JDBC store uses the same tables too, and runs the same scripts with `quarkus.messaging-outbox.jdbc.create-tables=true`. It reads the table names from `table-name` and `lease-table-name`, and renames the index and the unique constraint after the record table, as Hibernate ORM does.
 
 For another database, let Hibernate ORM write the script for your dialect, then copy the outbox tables into a migration:
 
@@ -878,7 +909,8 @@ All keys sit under `mp.messaging.outgoing.<channel>.outbox.`.
 | Key | Default | Description
 
 | `mode` | `transactional` | `transactional` or `optimistic` (see <<optimistic>>). `fallback` is a deprecated alias of `optimistic`.
-| `store` | auto-detected | `hibernate-orm` or `hibernate-reactive`.
+| `store` | auto-detected | `hibernate-orm`, `hibernate-reactive` or `jdbc`, or the `@Identifier` of another store (see <<custom-stores>>).
+| `datasource` | default datasource | JDBC store only. The datasource the channel's records are written to and relayed from.
 | `persistence-unit` | default unit | Hibernate ORM store only. Persistence unit whose session writes and relays the records. It must be the unit the outbox entities belong to, set by `quarkus.messaging-outbox.persistence-unit`.
 | `require-transaction` | `true` (`false` in optimistic mode) | Fail `send` when no transaction is active.
 | `relay.enabled` | `true` (`false` with a write-only store) | Set to `false` when another process drains the table (e.g., Debezium CDC), and use the `outbox-write-only` connector (see <<external-cdc>>). Optimistic mode needs the relay.
@@ -913,4 +945,13 @@ Build-time keys sit under `quarkus.messaging-outbox.`:
 | `table-name` | `outbox_record` | The name of the outbox record table.
 | `lease-table-name` | `outbox_lease` | The name of the outbox lease table.
 | `persistence-unit` | `<default>` | The persistence unit the outbox entities belong to.
+|===
+
+Runtime keys of the JDBC store:
+
+[cols="2,1,4"]
+|===
+| Key | Default | Description
+
+| `quarkus.messaging-outbox.jdbc.create-tables` | `false` | Create the outbox tables at startup when the record table is missing, with the script in <<schema>> for the database. For development and tests.
 |===

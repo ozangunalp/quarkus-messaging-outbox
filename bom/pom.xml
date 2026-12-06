@@ -47,6 +47,14 @@
                                 </dependencyExclusion>
                                 <dependencyExclusion>
                                     <groupId>io.quarkiverse.messaging.outbox</groupId>
+                                    <artifactId>quarkus-messaging-outbox-integration-tests-jdbc-hibernate-orm</artifactId>
+                                </dependencyExclusion>
+                                <dependencyExclusion>
+                                    <groupId>io.quarkiverse.messaging.outbox</groupId>
+                                    <artifactId>quarkus-messaging-outbox-integration-tests-jdbc-mysql</artifactId>
+                                </dependencyExclusion>
+                                <dependencyExclusion>
+                                    <groupId>io.quarkiverse.messaging.outbox</groupId>
                                     <artifactId>quarkus-messaging-outbox-integration-tests-debezium-source</artifactId>
                                 </dependencyExclusion>
                                 <dependencyExclusion>
