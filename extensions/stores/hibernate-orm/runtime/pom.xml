@@ -11,6 +11,11 @@
     <dependencies>
         <dependency>
             <groupId>io.quarkiverse.messaging.outbox</groupId>
+            <artifactId>quarkus-messaging-outbox-store-sql</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.quarkiverse.messaging.outbox</groupId>
             <artifactId>quarkus-messaging-outbox</artifactId>
             <version>${project.version}</version>
         </dependency>
@@ -47,6 +52,11 @@
                         <goals><goal>extension-descriptor</goal></goals>
                         <configuration>
                             <deployment>${project.groupId}:${project.artifactId}-deployment:${project.version}</deployment>
+                            <!-- The database modules: each installs itself with its JDBC driver -->
+                            <conditionalDependencies>
+                                <artifact>${project.groupId}:quarkus-messaging-outbox-store-postgresql:${project.version}</artifact>
+                                <artifact>${project.groupId}:quarkus-messaging-outbox-store-mysql:${project.version}</artifact>
+                            </conditionalDependencies>
                             <!-- Hibernate ORM as well as JTA: an application on the JDBC store has JTA but no Hibernate -->
                             <dependencyCondition>
                                 <artifact>io.quarkus:quarkus-narayana-jta</artifact>

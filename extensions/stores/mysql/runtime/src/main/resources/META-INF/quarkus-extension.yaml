@@ -1,0 +1,12 @@
+name: Quarkus Messaging Outbox - Store MySQL
+description: "MySQL support for the SQL stores of Quarkus Messaging Outbox: the lock table of locked writes"
+metadata:
+  keywords:
+    - messaging
+    - messaging-outbox
+    - mysql
+    - outbox
+  categories:
+    - "messaging"
+  status: "experimental"
+  unlisted: true

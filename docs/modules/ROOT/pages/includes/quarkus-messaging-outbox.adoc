@@ -70,5 +70,47 @@ endif::add-copy-button-to-env-var[]
 |string
 |`+++<default>+++`
 
+a| [[quarkus-messaging-outbox_quarkus-messaging-outbox-key-lock-table-name]] [.property-path]##link:#quarkus-messaging-outbox_quarkus-messaging-outbox-key-lock-table-name[`+++quarkus.messaging-outbox.key-lock-table-name+++`]##
+ifdef::add-copy-button-to-config-props[]
+config_property_copy_button:+++quarkus.messaging-outbox.key-lock-table-name+++[]
+endif::add-copy-button-to-config-props[]
+
+
+[.description]
+--
+The name of the lock table of locked writes (`outbox.locked-write`), on databases without a native lock, or with `outbox.locked-write.lock=table`.
+
+
+ifdef::add-copy-button-to-env-var[]
+Environment variable: env_var_with_copy_button:+++QUARKUS_MESSAGING_OUTBOX_KEY_LOCK_TABLE_NAME+++[]
+endif::add-copy-button-to-env-var[]
+ifndef::add-copy-button-to-env-var[]
+Environment variable: `+++QUARKUS_MESSAGING_OUTBOX_KEY_LOCK_TABLE_NAME+++`
+endif::add-copy-button-to-env-var[]
+--
+|string
+|`+++outbox_key_lock+++`
+
+a| [[quarkus-messaging-outbox_quarkus-messaging-outbox-locked-write-verify]] [.property-path]##link:#quarkus-messaging-outbox_quarkus-messaging-outbox-locked-write-verify[`+++quarkus.messaging-outbox.locked-write.verify+++`]##
+ifdef::add-copy-button-to-config-props[]
+config_property_copy_button:+++quarkus.messaging-outbox.locked-write.verify+++[]
+endif::add-copy-button-to-config-props[]
+
+
+[.description]
+--
+Check at startup, once per datasource and lock, that the lock of locked writes excludes: one connection takes it, and a second one must be refused. It catches a missing privilege, or a proxy or a compatible database that accepts the lock without locking. Turn it off only where the check itself cannot run.
+
+
+ifdef::add-copy-button-to-env-var[]
+Environment variable: env_var_with_copy_button:+++QUARKUS_MESSAGING_OUTBOX_LOCKED_WRITE_VERIFY+++[]
+endif::add-copy-button-to-env-var[]
+ifndef::add-copy-button-to-env-var[]
+Environment variable: `+++QUARKUS_MESSAGING_OUTBOX_LOCKED_WRITE_VERIFY+++`
+endif::add-copy-button-to-env-var[]
+--
+|boolean
+|`+++true+++`
+
 |===
 

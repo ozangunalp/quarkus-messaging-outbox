@@ -64,6 +64,17 @@ final class OutboxChannelChecks {
             throw new IllegalStateException("outbox.remove-after-insert=true is set on channel '" + channel
                     + "', but its store, " + storeName + ", does not support it");
         }
+        if (OutboxConfig.lockedWrite(channelConfig)) {
+            if (!features.contains(Feature.LOCKED_WRITE)) {
+                throw new IllegalStateException("The store of channel '" + channel + "', " + storeName
+                        + ", does not support " + OutboxConfig.LOCKED_WRITE);
+            }
+            if (OutboxConfig.ORDERING_NONE.equals(config.ordering())) {
+                throw new IllegalStateException(OutboxConfig.LOCKED_WRITE + "=true is set on channel '" + channel
+                        + "', whose ordering is none: locked writes only order the records of ordered channels. Set"
+                        + " outbox.ordering=key or strict, or remove " + OutboxConfig.LOCKED_WRITE);
+            }
+        }
         if (config.relayEnabled() && channelConfig != null && WriteOnlyConnector.NAME
                 .equals(channelConfig.getOptionalValue("connector", String.class).orElse(null))) {
             throw new IllegalStateException("Channel '" + channel + "' uses the " + WriteOnlyConnector.NAME

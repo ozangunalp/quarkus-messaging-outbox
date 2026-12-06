@@ -45,6 +45,33 @@ public class OutboxConfigParsingTest {
     }
 
     @Test
+    void lockedWriteSettings() {
+        var none = channel(Map.of());
+        assertThat(OutboxConfig.lockedWrite(none)).isFalse();
+        assertThat(OutboxConfig.lockedWriteLock(none)).isEqualTo("auto");
+
+        var set = channel(Map.of("outbox.locked-write", "true", "outbox.locked-write.lock", "table"));
+        assertThat(OutboxConfig.lockedWrite(set)).isTrue();
+        assertThat(OutboxConfig.lockedWriteLock(set)).isEqualTo("table");
+        assertThat(OutboxConfig.lockedWriteLock(channel(Map.of("outbox.locked-write.lock", "native"))))
+                .isEqualTo("native");
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> OutboxConfig.from(channel(Map.of(
+                "outbox.locked-write", "true", "outbox.locked-write.lock", "advisory"))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("outbox.locked-write.lock")
+                .hasMessageContaining("auto, native, table");
+    }
+
+    @Test
+    void orderingDefaults() {
+        assertThat(OutboxConfig.ordering(null)).isEqualTo("strict");
+        assertThat(OutboxConfig.ordering(channel(Map.of()))).isEqualTo("strict");
+        assertThat(OutboxConfig.ordering(channel(Map.of("outbox.mode", "optimistic")))).isEqualTo("none");
+        assertThat(OutboxConfig.ordering(channel(Map.of("outbox.ordering", "key")))).isEqualTo("key");
+    }
+
+    @Test
     void e5_customValues() {
         OutboxConfig config = new OutboxConfig(50, 5, Duration.ofMillis(500), Duration.ofSeconds(30),
                 Duration.ofSeconds(10), Duration.ofMinutes(1), "key", "keep", 512);

@@ -15,6 +15,19 @@ public class OutboxConfig {
     /** Deprecated alias of {@link #MODE_OPTIMISTIC}. */
     private static final String MODE_FALLBACK = "fallback";
 
+    public static final String ORDERING_STRICT = "strict";
+    public static final String ORDERING_KEY = "key";
+    public static final String ORDERING_NONE = "none";
+
+    public static final String LOCKED_WRITE = "outbox.locked-write";
+    public static final String LOCKED_WRITE_LOCK = "outbox.locked-write.lock";
+    /** The database's native lock if there is one, the lock table otherwise. */
+    public static final String LOCK_AUTO = "auto";
+    /** The database's native lock; refused on a database without one. */
+    public static final String LOCK_NATIVE = "native";
+    /** The lock table, on any database. */
+    public static final String LOCK_TABLE = "table";
+
     static final Duration DEFAULT_ACK_WAIT = Duration.ofMillis(50);
     /** Just above the Kafka producer's default delivery timeout (2 minutes), after which it nacks. */
     static final Duration DEFAULT_MAX_HOLD = Duration.ofMinutes(3);
@@ -139,10 +152,8 @@ public class OutboxConfig {
                     + " outbox.mode=optimistic instead, and outbox.optimistic.ack-wait instead of"
                     + " outbox.fallback.timeout");
         }
-        // Optimistic mode cannot keep order: a stored record is sent after later direct sends.
-        String ordering = config.getOptionalValue("outbox.ordering", String.class)
-                .orElse(optimistic ? "none" : "strict");
-        requireOneOf("outbox.ordering", ordering, "strict", "key", "none");
+        String ordering = ordering(config);
+        lockedWriteLock(config); // validates the value
         if (optimistic && !"none".equals(ordering)) {
             throw new IllegalArgumentException(
                     "outbox.mode=optimistic requires outbox.ordering=none, but it is set to '" + ordering + "'");
@@ -211,6 +222,35 @@ public class OutboxConfig {
      */
     public static boolean removeAfterInsert(Config config) {
         return config != null && config.getOptionalValue("outbox.remove-after-insert", Boolean.class).orElse(false);
+    }
+
+    /**
+     * The value of {@code outbox.ordering}: {@code strict}, {@code key} or {@code none}. It defaults to {@code none}
+     * in optimistic mode, which cannot keep order, and to {@code strict} otherwise.
+     */
+    public static String ordering(Config config) {
+        // Optimistic mode cannot keep order: a stored record is sent after later direct sends.
+        String ordering = config == null ? ORDERING_STRICT
+                : config.getOptionalValue("outbox.ordering", String.class)
+                        .orElse(MODE_OPTIMISTIC.equals(mode(config)) ? ORDERING_NONE : ORDERING_STRICT);
+        requireOneOf("outbox.ordering", ordering, ORDERING_STRICT, ORDERING_KEY, ORDERING_NONE);
+        return ordering;
+    }
+
+    /**
+     * {@code outbox.locked-write}: lock the record's ordering scope before inserting it, so that writers of one scope
+     * commit in the order they insert.
+     */
+    public static boolean lockedWrite(Config config) {
+        return config != null && config.getOptionalValue(LOCKED_WRITE, Boolean.class).orElse(false);
+    }
+
+    /** {@code outbox.locked-write.lock}: {@code auto}, {@code native} or {@code table}. */
+    public static String lockedWriteLock(Config config) {
+        String lock = config == null ? LOCK_AUTO
+                : config.getOptionalValue(LOCKED_WRITE_LOCK, String.class).orElse(LOCK_AUTO);
+        requireOneOf(LOCKED_WRITE_LOCK, lock, LOCK_AUTO, LOCK_NATIVE, LOCK_TABLE);
+        return lock;
     }
 
     private static void requireOneOf(String key, String value, String... allowed) {

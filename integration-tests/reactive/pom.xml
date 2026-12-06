@@ -28,6 +28,20 @@
             <groupId>io.quarkus</groupId>
             <artifactId>quarkus-reactive-pg-client</artifactId>
         </dependency>
+        <!--
+          The advisory lock of locked writes: a reactive application has no JDBC driver to install it. Listing it
+          stops the store from installing itself, so the store is listed too.
+        -->
+        <dependency>
+            <groupId>io.quarkiverse.messaging.outbox</groupId>
+            <artifactId>quarkus-messaging-outbox-hibernate-reactive</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.quarkiverse.messaging.outbox</groupId>
+            <artifactId>quarkus-messaging-outbox-store-postgresql</artifactId>
+            <version>${project.version}</version>
+        </dependency>
         <!-- Reactive @Transactional, to check that the outbox write joins the caller's transaction -->
         <dependency>
             <groupId>io.quarkus</groupId>
@@ -70,6 +84,19 @@
         <dependency>
             <groupId>io.quarkiverse.messaging.outbox</groupId>
             <artifactId>quarkus-messaging-outbox-jackson-deployment</artifactId>
+            <version>${project.version}</version>
+            <type>pom</type>
+            <scope>test</scope>
+            <exclusions>
+                <exclusion>
+                    <groupId>*</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>io.quarkiverse.messaging.outbox</groupId>
+            <artifactId>quarkus-messaging-outbox-store-postgresql-deployment</artifactId>
             <version>${project.version}</version>
             <type>pom</type>
             <scope>test</scope>

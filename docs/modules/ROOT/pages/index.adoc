@@ -47,6 +47,8 @@ That's it. The following extensions activate automatically:
 | Kafka connector | `quarkus-messaging-kafka`
 | AMQP connector | `quarkus-messaging-amqp`
 | RabbitMQ connector | `quarkus-messaging-rabbitmq`
+| PostgreSQL module of <<locked-writes>> | `quarkus-jdbc-postgresql`
+| MySQL module of <<locked-writes>> | `quarkus-jdbc-mysql`
 |===
 
 Applications that don't use Hibernate add the JDBC store themselves, `quarkus-messaging-outbox-jdbc` (see <<jdbc-store>>).
@@ -400,6 +402,85 @@ Records with the same key are delivered in order. Records with different keys ar
 
 All records are delivered in parallel up to `max-in-flight`. A nack retries the failing record independently.
 
+[[locked-writes]]
+=== Locked writes
+
+The relay delivers records in `seq` order, and the database assigns `seq` at the insert, not at the commit. Two transactions that write the same key can commit in the other order: the relay may then claim the second record while the first is still invisible, and send it first (see <<guarantees>>).
+
+`outbox.locked-write=true` closes this hole. Before the insert, the store takes a lock scoped to the transaction on the record's ordering scope: the channel and key with `ordering=key`, the whole channel with `strict`. A second writer of the same scope waits until the first transaction commits or rolls back, so within a scope, `seq` order is commit order.
+
+[source,properties]
+----
+mp.messaging.outgoing.orders.outbox.ordering=key
+mp.messaging.outgoing.orders.outbox.locked-write=true
+----
+
+* *What waits:* only writers of the same scope. Other keys, and records without a key under `ordering=key`, don't lock. Under `strict`, every writer of the channel waits for the others: use it only when the channel's write rate is low.
+* *Stores:* the Hibernate ORM, Hibernate Reactive and JDBC stores take the same lock, so writers of different stores, or of different applications, on one database exclude each other. A custom store declares `LOCKED_WRITE` to support it (see <<custom-stores>>).
+* *Refused at startup:* `locked-write=true` with `ordering=none`, which keeps no order, and with a store that does not declare `LOCKED_WRITE`.
+* *Deadlocks:* a transaction that writes several keys takes several locks. Two transactions that write the same keys in a different order can deadlock; the database aborts one of them. Write the keys in a stable order, or retry.
+* *Cost:* one more statement per send, and the wait of the writers that contend.
+
+==== The lock
+
+`outbox.locked-write.lock` picks the lock:
+
+* `auto` (default): the database's native lock when its module is installed, the lock table otherwise. Startup logs a warning when a native lock exists but its module is missing.
+* `native`: the native lock. Startup fails if the database has none, or its module is missing.
+* `table`: the lock table, on any database. A row lock on one of its 4096 rows: two scopes can share a row, and then wait for each other for nothing.
+
+[cols="1,2,2"]
+|===
+| Database | Native lock | Module
+
+| PostgreSQL | `pg_advisory_xact_lock` | `quarkus-messaging-outbox-store-postgresql`
+| MySQL, MariaDB | none: the lock table | `quarkus-messaging-outbox-store-mysql`, for the table's `InnoDB` engine
+| Other databases | none: the lock table | -
+|===
+
+A module installs itself with the Quarkus JDBC driver of its database. A Hibernate Reactive application has no JDBC driver: it adds the module itself, and declares the Hibernate Reactive store too, which then no longer activates on its own:
+
+[source,xml]
+----
+<dependency>
+    <groupId>io.quarkiverse.messaging.outbox</groupId>
+    <artifactId>quarkus-messaging-outbox-hibernate-reactive</artifactId>
+</dependency>
+<dependency>
+    <groupId>io.quarkiverse.messaging.outbox</groupId>
+    <artifactId>quarkus-messaging-outbox-store-postgresql</artifactId>
+</dependency>
+----
+
+The lock key hashes the channel and the scope. Every store and application must use the same lock on one database: writers with different locks don't exclude each other.
+
+==== The lock table
+
+The table lock uses `outbox_key_lock`, or the table that `quarkus.messaging-outbox.key-lock-table-name` names. The store creates it and inserts its 4096 rows at startup when it creates its own tables: with `quarkus.messaging-outbox.jdbc.create-tables=true`, or a Hibernate ORM schema strategy of `create`, `drop-and-create` or `update`. The Hibernate Reactive store creates it whenever it is missing. Otherwise create it with your migrations:
+
+.PostgreSQL
+[source,sql]
+----
+create table outbox_key_lock (slot integer not null, primary key (slot));
+insert into outbox_key_lock (slot) select generate_series(0, 4095);
+----
+
+.MySQL
+[source,sql]
+----
+create table outbox_key_lock (slot integer not null, primary key (slot)) engine = InnoDB;
+set session cte_max_recursion_depth = 4096;
+insert into outbox_key_lock (slot)
+    with recursive slots (slot) as (select 0 union all select slot + 1 from slots where slot < 4095)
+    select slot from slots;
+----
+
+Startup fails when the table is missing, and inserts the missing rows when it can.
+
+==== The startup check
+
+At startup, the store checks once per datasource or persistence unit that its lock excludes: one connection takes it, a second one tries it and must be refused. Both roll back. A connection pooler in transaction mode or a proxy can break advisory locks: the check then fails startup, and names `outbox.locked-write.lock=table` as the fix. Set `quarkus.messaging-outbox.locked-write.verify=false` when the check itself cannot run, for example without the rights the lock table needs.
+
 === Retries
 
 A nacked record is scheduled for retry after `min(backoff.max, backoff.initial * 2^(attempts - 1))`, plus up to 20% random jitter. With the defaults, the retries come after about 1s, 2s, 4s and so on, up to 1 minute.
@@ -533,7 +614,7 @@ mp.messaging.outgoing.orders.outbox.datasource=orders
 * An `OutboxStore` also serves this extension's relay: it adds the claim, delete and lease operations.
 * A `HoldingWriter` can write held records, which optimistic mode needs.
 
-A writer declares what else it supports through `features()`. Startup fails when a setting needs a feature the store does not declare: `COMMIT_HOOK` for an optimistic `rollback-handler`, `REMOVE_AFTER_INSERT` for `remove-after-insert`. A writer that declares `ASSIGNS_ID` gets records without an ID, refuses an ID set with `OutboxMetadata.withId`, and needs the relay disabled.
+A writer declares what else it supports through `features()`. Startup fails when a setting needs a feature the store does not declare: `COMMIT_HOOK` for an optimistic `rollback-handler`, `REMOVE_AFTER_INSERT` for `remove-after-insert`, `LOCKED_WRITE` for `locked-write` (see <<locked-writes>>). A SQL store can take the lock with the `quarkus-messaging-outbox-store-sql` library, which the bundled stores use: `KeyLock.choose` picks the lock for the channel's setting and database, and `KeyLockSetup` prepares the table and runs the startup check. A writer that declares `ASSIGNS_ID` gets records without an ID, refuses an ID set with `OutboxMetadata.withId`, and needs the relay disabled.
 
 [[schema]]
 === Database schema
@@ -576,6 +657,7 @@ A few columns limit what you can send:
 * `channel`, `msg_key` and `payload_type` hold up to 255 characters. A longer key or channel name makes `send` fail.
 * `last_error` holds the first 1000 characters of the last failure message.
 
+[[guarantees]]
 == Guarantees and limits
 
 === What is guaranteed
@@ -587,7 +669,7 @@ A few columns limit what you can send:
 === What is not guaranteed
 
 - *Exactly-once delivery.* A crash after the broker ack but before the record is deleted produces a duplicate. On Kafka, the transactional delivery removes it (see <<kafka-exactly-once>>). Otherwise consumers can deduplicate on the outbox ID, available as `OutboxMetadata.getId()` on the message and as the `outbox-id` header on Kafka records. For AMQP and RabbitMQ, the outbox ID is also set as the message id when the application did not set one.
-- *Commit order, with the polling relay.* Records are ordered by `seq`, which the database assigns when the row is inserted, not when the transaction commits. If two transactions write records for the same channel (or the same key) and the first one to insert commits last, the relay can send the second record first: it is the only one visible when the relay claims. Records written by one transaction, or by transactions that do not overlap, keep their order. If two writers can overlap and their order matters, serialize them in the application, for example with a lock on the entity both transactions update, or relay from the transaction log with Debezium (see <<debezium>>).
+- *Commit order, with the polling relay.* Records are ordered by `seq`, which the database assigns when the row is inserted, not when the transaction commits. If two transactions write records for the same channel (or the same key) and the first one to insert commits last, the relay can send the second record first: it is the only one visible when the relay claims. Records written by one transaction, or by transactions that do not overlap, keep their order. If two writers can overlap and their order matters, set `outbox.locked-write=true` (see <<locked-writes>>), serialize them in the application, for example with a lock on the entity both transactions update, or relay from the transaction log with Debezium (see <<debezium>>).
 - *No reordering after failover.* When the lease holder dies and another instance takes over, the stale holder's in-flight message may be sent again, producing a duplicate. Reordering is not possible once the stale holder stops.
 
 === Failure matrix
@@ -917,7 +999,9 @@ All keys sit under `mp.messaging.outgoing.<channel>.outbox.`.
 | `remove-after-insert` | `false` | Delete the record in the transaction that writes it, so the table stays empty. Only with `relay.enabled=false` and a relay that reads the transaction log, such as Debezium on Kafka Connect: nothing else can see the record. Startup fails if the relay is enabled.
 | `relay.source` | `polling` | The record source for the relay. `polling` claims from the outbox table, `debezium` reads the transaction log (see <<debezium>>). Other values name an `OutboxRecordSource.Factory` bean.
 | `relay.delivery` | `channel` | How the relay hands records to the broker. `channel` sends through the channel's connector, `kafka-transactional` sends in Kafka transactions (see <<kafka-exactly-once>>). Other values name an `OutboxDelivery.Factory` bean.
-| `ordering` | `strict` | `strict`, `key`, or `none`.
+| `ordering` | `strict` (`none` in optimistic mode) | `strict`, `key`, or `none`.
+| `locked-write` | `false` | Lock the record's ordering scope before the insert, so that `seq` order is commit order (see <<locked-writes>>). Needs `ordering=key` or `strict`.
+| `locked-write.lock` | `auto` | `auto`, `native` or `table`: the lock of locked writes (see <<locked-writes>>).
 | `max-in-flight` | `1024` | Upper bound on unacknowledged records for `key` and `none` modes.
 | `poll-interval` | `5s` | Recovery poll period.
 | `batch-size` | `100` | Records claimed per query.
@@ -954,4 +1038,14 @@ Runtime keys of the JDBC store:
 | Key | Default | Description
 
 | `quarkus.messaging-outbox.jdbc.create-tables` | `false` | Create the outbox tables at startup when the record table is missing, with the script in <<schema>> for the database. For development and tests.
+|===
+
+Runtime keys of locked writes:
+
+[cols="2,1,4"]
+|===
+| Key | Default | Description
+
+| `quarkus.messaging-outbox.key-lock-table-name` | `outbox_key_lock` | The lock table of locked writes (see <<locked-writes>>).
+| `quarkus.messaging-outbox.locked-write.verify` | `true` | Check at startup that the lock of locked writes excludes.
 |===
