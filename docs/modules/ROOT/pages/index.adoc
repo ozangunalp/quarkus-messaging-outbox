@@ -409,17 +409,29 @@ All records are delivered in parallel up to `max-in-flight`. A nack retries the 
 
 The relay delivers records in `seq` order, and the database assigns `seq` at the insert, not at the commit. Two transactions that write the same key can commit in the other order: the relay may then claim the second record while the first is still invisible, and send it first (see <<guarantees>>).
 
-`outbox.locked-write=true` closes this hole. Before the insert, the store takes a lock scoped to the transaction on the record's ordering scope: the channel and key with `ordering=key`, the whole channel with `strict`. A second writer of the same scope waits until the first transaction commits or rolls back, so within a scope, `seq` order is commit order.
+Locked writes close this hole. Before the insert, the store takes a lock scoped to the transaction on the record's ordering scope: the channel and key with `ordering=key`, the whole channel with `strict`. A second writer of the same scope waits until the first transaction commits or rolls back, so within a scope, `seq` order is commit order.
+
+*They are on by default for `ordering=key` channels* whose relay polls the outbox table. They are off by default on other channels:
+
+* `strict` channels;
+* channels whose relay is disabled, since whatever reads the table orders the records;
+* channels whose relay reads the transaction log, such as the Debezium source, which already sends in commit order.
+
+`outbox.locked-write` turns them on or off explicitly:
 
 [source,properties]
 ----
+# A key channel: on by default
 mp.messaging.outgoing.orders.outbox.ordering=key
-mp.messaging.outgoing.orders.outbox.locked-write=true
+# Off, when the application already serializes the writers of a key
+mp.messaging.outgoing.orders.outbox.locked-write=false
 ----
 
-* *What waits:* only writers of the same scope. Other keys, and records without a key under `ordering=key`, don't lock. Under `strict`, every writer of the channel waits for the others: use it only when the channel's write rate is low.
+* *Default or explicit:* an explicit `locked-write=true` fails startup when its lock can't be set up, for example a missing lock table or a missing Oracle grant. The default doesn't fail startup: such a channel runs unlocked and startup logs a warning that says why. Set `locked-write=true` to make it fail instead, or `false` to silence it.
+* *What waits:* only writers of the same scope. Other keys, and records without a key under `ordering=key`, don't lock. Under `strict`, every writer of the channel waits for the others, and startup logs a warning: use it only when the channel's write rate is low.
 * *Stores:* the Hibernate ORM, Hibernate Reactive and JDBC stores take the same lock, so writers of different stores, or of different applications, on one database exclude each other. A custom store declares `LOCKED_WRITE` to support it (see <<custom-stores>>).
-* *Refused at startup:* `locked-write=true` with `ordering=none`, which keeps no order, and with a store that does not declare `LOCKED_WRITE`.
+* *Refused at startup:* `locked-write=true` with `ordering=none`, which keeps no order, and with a store that does not declare `LOCKED_WRITE`. The default doesn't apply to such a store.
+* *Upgrading:* `key` channels on MySQL, MariaDB, or any database without a native lock now use the lock table. Applications whose schema the store doesn't create add it with their migrations (see <<lock-table>>). Until they do, those channels run unlocked with a warning.
 * *Deadlocks:* a transaction that writes several keys takes several locks. Two transactions that write the same keys in a different order can deadlock; the database aborts one of them. Write the keys in a stable order, or retry.
 * *Cost:* one more statement per send, and the wait of the writers that contend.
 
@@ -469,6 +481,7 @@ A module installs itself with the Quarkus JDBC driver of its database. A Hiberna
 
 The lock key hashes the channel and the scope. Every store and application must use the same lock on one database: writers with different locks don't exclude each other.
 
+[[lock-table]]
 ==== The lock table
 
 The table lock uses `outbox_key_lock`, or the table that `quarkus.messaging-outbox.key-lock-table-name` names. The store creates it and inserts its 4096 rows at startup when it creates its own tables: with `quarkus.messaging-outbox.jdbc.create-tables=true`, or a Hibernate ORM schema strategy of `create`, `drop-and-create` or `update`. The Hibernate Reactive store creates it whenever it is missing. Otherwise create it with your migrations:
@@ -1031,7 +1044,7 @@ All keys sit under `mp.messaging.outgoing.<channel>.outbox.`.
 | `relay.source` | `polling` | The record source for the relay. `polling` claims from the outbox table, `debezium` reads the transaction log (see <<debezium>>). Other values name an `OutboxRecordSource.Factory` bean.
 | `relay.delivery` | `channel` | How the relay hands records to the broker. `channel` sends through the channel's connector, `kafka-transactional` sends in Kafka transactions (see <<kafka-exactly-once>>). Other values name an `OutboxDelivery.Factory` bean.
 | `ordering` | `strict` (`none` in optimistic mode) | `strict`, `key`, or `none`.
-| `locked-write` | `false` | Lock the record's ordering scope before the insert, so that `seq` order is commit order (see <<locked-writes>>). Needs `ordering=key` or `strict`.
+| `locked-write` | `true` for `key` channels whose relay polls the table, else `false` | Lock the record's ordering scope before the insert, so that `seq` order is commit order (see <<locked-writes>>). Needs `ordering=key` or `strict`.
 | `locked-write.lock` | `auto` | `auto`, `native` or `table`: the lock of locked writes (see <<locked-writes>>).
 | `max-in-flight` | `1024` | Upper bound on unacknowledged records for `key` and `none` modes.
 | `poll-interval` | `5s` | Recovery poll period.

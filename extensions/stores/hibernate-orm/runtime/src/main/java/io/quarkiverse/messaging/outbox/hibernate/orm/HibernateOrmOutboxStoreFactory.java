@@ -32,6 +32,7 @@ import io.quarkiverse.messaging.outbox.spi.OutboxStoreContext;
 import io.quarkiverse.messaging.outbox.store.sql.DatabaseKinds;
 import io.quarkiverse.messaging.outbox.store.sql.KeyLock;
 import io.quarkiverse.messaging.outbox.store.sql.KeyLockSetup;
+import io.quarkiverse.messaging.outbox.store.sql.LockedWrite;
 import io.quarkiverse.messaging.outbox.store.sql.OutboxDatabase;
 import io.quarkus.hibernate.orm.PersistenceUnit;
 import io.smallrye.common.annotation.Identifier;
@@ -101,12 +102,14 @@ public class HibernateOrmOutboxStoreFactory implements OutboxStore.Factory {
         TransactionManager transactionManager = transactionManagers.isResolvable() ? transactionManagers.get() : null;
         Config channelConfig = context.getChannelConfig();
         String unit = puName == null ? PersistenceUnit.DEFAULT : puName;
+        String ordering = OutboxConfig.ordering(channelConfig);
         KeyLock keyLock = OutboxConfig.lockedWrite(channelConfig)
-                ? keyLock(context.getChannel(), channelConfig, sf, unit, transactionManager)
+                ? LockedWrite.setUp(context.getChannel(), OutboxConfig.lockedWriteSetting(channelConfig).isPresent(),
+                        ordering, () -> keyLock(context.getChannel(), channelConfig, sf, unit, transactionManager),
+                        log::warn)
                 : null;
         return new HibernateOrmOutboxStore(sf, txRegistryInstance.get(), transactionManager, context,
-                Clock.systemUTC(), requireTx, OutboxConfig.removeAfterInsert(channelConfig), keyLock,
-                OutboxConfig.ordering(channelConfig));
+                Clock.systemUTC(), requireTx, OutboxConfig.removeAfterInsert(channelConfig), keyLock, ordering);
     }
 
     /**

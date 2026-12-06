@@ -28,6 +28,7 @@ import io.quarkiverse.messaging.outbox.spi.OutboxStore;
 import io.quarkiverse.messaging.outbox.spi.OutboxStoreContext;
 import io.quarkiverse.messaging.outbox.store.sql.KeyLock;
 import io.quarkiverse.messaging.outbox.store.sql.KeyLockSetup;
+import io.quarkiverse.messaging.outbox.store.sql.LockedWrite;
 import io.quarkiverse.messaging.outbox.store.sql.OutboxDatabase;
 import io.quarkus.datasource.common.runtime.DataSourceUtil;
 import io.smallrye.common.annotation.Identifier;
@@ -102,7 +103,10 @@ public class JdbcOutboxStoreFactory implements OutboxStore.Factory {
 
         String ordering = OutboxConfig.ordering(channelConfig);
         KeyLock keyLock = OutboxConfig.lockedWrite(channelConfig)
-                ? keyLock(context.getChannel(), channelConfig, dialect, dataSource, dataSourceName, transactionManager)
+                ? LockedWrite.setUp(context.getChannel(), OutboxConfig.lockedWriteSetting(channelConfig).isPresent(),
+                        ordering, () -> keyLock(context.getChannel(), channelConfig, dialect, dataSource,
+                                dataSourceName, transactionManager),
+                        log::warn)
                 : null;
 
         return new JdbcOutboxStore(dataSource, dialect, tables, txRegistries.get(), transactionManager, context,

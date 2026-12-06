@@ -45,6 +45,27 @@ public class OutboxConfigParsingTest {
     }
 
     @Test
+    void lockedWriteDefaults() {
+        // On by default for key channels whose relay polls the table.
+        assertThat(OutboxConfig.lockedWrite(channel(Map.of("outbox.ordering", "key")))).isTrue();
+        assertThat(OutboxConfig.lockedWriteSetting(channel(Map.of("outbox.ordering", "key")))).isEmpty();
+        // Off for strict and none, a disabled relay, a relay reading the transaction log, and optimistic mode.
+        assertThat(OutboxConfig.lockedWrite(channel(Map.of()))).isFalse();
+        assertThat(OutboxConfig.lockedWrite(channel(Map.of("outbox.ordering", "none")))).isFalse();
+        assertThat(OutboxConfig.lockedWrite(channel(Map.of("outbox.ordering", "key",
+                "outbox.relay.enabled", "false")))).isFalse();
+        assertThat(OutboxConfig.lockedWrite(channel(Map.of("outbox.ordering", "key",
+                "outbox.relay.source", "debezium")))).isFalse();
+        assertThat(OutboxConfig.lockedWrite(channel(Map.of("outbox.mode", "optimistic")))).isFalse();
+        assertThat(OutboxConfig.lockedWriteByDefault(channel(Map.of("outbox.ordering", "key")), false)).isFalse();
+        // An explicit setting wins.
+        assertThat(OutboxConfig.lockedWrite(channel(Map.of("outbox.ordering", "key",
+                "outbox.locked-write", "false")))).isFalse();
+        assertThat(OutboxConfig.lockedWrite(channel(Map.of("outbox.ordering", "key",
+                "outbox.relay.enabled", "false", "outbox.locked-write", "true")))).isTrue();
+    }
+
+    @Test
     void lockedWriteSettings() {
         var none = channel(Map.of());
         assertThat(OutboxConfig.lockedWrite(none)).isFalse();

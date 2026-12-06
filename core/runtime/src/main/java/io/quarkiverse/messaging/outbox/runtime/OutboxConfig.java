@@ -20,6 +20,8 @@ public class OutboxConfig {
     public static final String ORDERING_NONE = "none";
 
     public static final String LOCKED_WRITE = "outbox.locked-write";
+    /** The default {@code outbox.relay.source}, which claims records from the outbox table. */
+    public static final String SOURCE_POLLING = "polling";
     public static final String LOCKED_WRITE_LOCK = "outbox.locked-write.lock";
     /** The database's native lock if there is one, the lock table otherwise. */
     public static final String LOCK_AUTO = "auto";
@@ -239,10 +241,33 @@ public class OutboxConfig {
 
     /**
      * {@code outbox.locked-write}: lock the record's ordering scope before inserting it, so that writers of one scope
-     * commit in the order they insert.
+     * commit in the order they insert. Set explicitly, or else {@linkplain #lockedWriteByDefault on by default} for
+     * {@code key} channels whose relay polls the table.
+     * <p>
+     * For the stores that serve the relay, whose relay is enabled unless {@code outbox.relay.enabled=false}.
      */
     public static boolean lockedWrite(Config config) {
-        return config != null && config.getOptionalValue(LOCKED_WRITE, Boolean.class).orElse(false);
+        return lockedWriteSetting(config).orElseGet(() -> lockedWriteByDefault(config,
+                config == null || config.getOptionalValue("outbox.relay.enabled", Boolean.class).orElse(true)));
+    }
+
+    /** The explicit {@code outbox.locked-write} of a channel, if set. */
+    public static Optional<Boolean> lockedWriteSetting(Config config) {
+        return config == null ? Optional.empty() : config.getOptionalValue(LOCKED_WRITE, Boolean.class);
+    }
+
+    /**
+     * Whether locked writes are on when {@code outbox.locked-write} isn't set: for {@code ordering=key} channels whose
+     * relay is enabled and polls the table. A relay that reads the transaction log, such as Debezium's, already sends
+     * in commit order, and a disabled relay leaves ordering to whatever reads the table.
+     * <p>
+     * Unlike an explicit {@code true}, the default never fails startup: a store without the feature, or a lock that
+     * cannot be prepared, leaves the channel unlocked with a warning.
+     */
+    public static boolean lockedWriteByDefault(Config config, boolean relayEnabled) {
+        String source = config == null ? SOURCE_POLLING
+                : config.getOptionalValue("outbox.relay.source", String.class).orElse(SOURCE_POLLING);
+        return relayEnabled && ORDERING_KEY.equals(ordering(config)) && SOURCE_POLLING.equals(source);
     }
 
     /** {@code outbox.locked-write.lock}: {@code auto}, {@code native} or {@code table}. */
