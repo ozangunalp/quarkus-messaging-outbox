@@ -64,7 +64,8 @@ final class OutboxChannelChecks {
             throw new IllegalStateException("outbox.remove-after-insert=true is set on channel '" + channel
                     + "', but its store, " + storeName + ", does not support it");
         }
-        if (OutboxConfig.lockedWrite(channelConfig)) {
+        // Only an explicit setting is checked: the default applies where the store supports it.
+        if (OutboxConfig.lockedWriteSetting(channelConfig).orElse(false)) {
             if (!features.contains(Feature.LOCKED_WRITE)) {
                 throw new IllegalStateException("The store of channel '" + channel + "', " + storeName
                         + ", does not support " + OutboxConfig.LOCKED_WRITE);

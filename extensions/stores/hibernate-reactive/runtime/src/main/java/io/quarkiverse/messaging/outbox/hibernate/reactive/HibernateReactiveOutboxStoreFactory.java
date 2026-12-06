@@ -23,6 +23,7 @@ import io.quarkiverse.messaging.outbox.spi.OutboxStore;
 import io.quarkiverse.messaging.outbox.spi.OutboxStoreContext;
 import io.quarkiverse.messaging.outbox.store.sql.DatabaseKinds;
 import io.quarkiverse.messaging.outbox.store.sql.KeyLock;
+import io.quarkiverse.messaging.outbox.store.sql.LockedWrite;
 import io.quarkiverse.messaging.outbox.store.sql.OutboxDatabase;
 import io.smallrye.common.annotation.Identifier;
 import io.vertx.core.Vertx;
@@ -70,11 +71,15 @@ public class HibernateReactiveOutboxStoreFactory implements OutboxStore.Factory 
                 .flatMap(cfg -> cfg.getOptionalValue("outbox.require-transaction", Boolean.class))
                 .orElse(!optimistic);
         Config channelConfig = context.getChannelConfig();
-        KeyLock keyLock = OutboxConfig.lockedWrite(channelConfig) ? keyLock(context.getChannel(), channelConfig) : null;
+        String ordering = OutboxConfig.ordering(channelConfig);
+        KeyLock keyLock = OutboxConfig.lockedWrite(channelConfig)
+                ? LockedWrite.setUp(context.getChannel(), OutboxConfig.lockedWriteSetting(channelConfig).isPresent(),
+                        ordering, () -> keyLock(context.getChannel(), channelConfig), log::warn)
+                : null;
         // The CDI session resolves to the session of the current reactive @Transactional transaction.
         return new HibernateReactiveOutboxStore(sessionFactory, session.isResolvable() ? session::get : null,
                 context, Clock.systemUTC(), signalDelay, vertx, requireTx,
-                OutboxConfig.removeAfterInsert(channelConfig), keyLock, OutboxConfig.ordering(channelConfig));
+                OutboxConfig.removeAfterInsert(channelConfig), keyLock, ordering);
     }
 
     /**
@@ -86,8 +91,8 @@ public class HibernateReactiveOutboxStoreFactory implements OutboxStore.Factory 
         Config config = ConfigProvider.getConfig();
         String dbKind = config.getOptionalValue("quarkus.datasource.db-kind", String.class)
                 .map(DatabaseKinds::fromDbKind)
-                .orElseThrow(() -> new IllegalStateException("Channel '" + channel + "' sets outbox.locked-write,"
-                        + " but quarkus.datasource.db-kind is not set: the Hibernate Reactive store needs it to choose"
+                .orElseThrow(() -> new IllegalStateException("Channel '" + channel + "' has locked writes, but"
+                        + " quarkus.datasource.db-kind is not set: the Hibernate Reactive store needs it to choose"
                         + " the lock"));
         KeyLock lock = KeyLock.choose(channel, OutboxConfig.lockedWriteLock(channelConfig), dbKind, databases,
                 outboxConfig.keyLockTableName());
