@@ -58,4 +58,61 @@ public class OutboxConfigParsingTest {
         assertThat(config.retention()).isEqualTo("keep");
         assertThat(config.maxInFlight()).isEqualTo(512);
     }
+
+    // ISO-8601 durations: the plain SmallRye config of these tests has no converter for "10s".
+    @Test
+    void optimisticModeDefaults() {
+        OutboxConfig config = OutboxConfig.from(channel(Map.of("outbox.mode", "optimistic")));
+        assertThat(config.isOptimistic()).isTrue();
+        assertThat(config.mode()).isEqualTo("optimistic");
+        assertThat(config.ordering()).isEqualTo("none");
+        assertThat(config.ackWait()).isEqualTo(Duration.ofMillis(50));
+        assertThat(config.maxHold()).isEqualTo(Duration.ofMinutes(3));
+        assertThat(config.rollbackHandler()).isEmpty();
+    }
+
+    @Test
+    void optimisticModeCustomValues() {
+        OutboxConfig config = OutboxConfig.from(channel(Map.of(
+                "outbox.mode", "optimistic",
+                "outbox.optimistic.ack-wait", "PT0S",
+                "outbox.optimistic.max-hold", "PT30S",
+                "outbox.optimistic.rollback-handler", "compensate")));
+        assertThat(config.ackWait()).isZero();
+        assertThat(config.maxHold()).isEqualTo(Duration.ofSeconds(30));
+        assertThat(config.rollbackHandler()).contains("compensate");
+    }
+
+    @Test
+    void fallbackIsADeprecatedAliasOfOptimistic() {
+        OutboxConfig config = OutboxConfig.from(channel(Map.of(
+                "outbox.mode", "fallback",
+                "outbox.fallback.timeout", "PT2S")));
+        assertThat(config.isOptimistic()).isTrue();
+        assertThat(config.mode()).isEqualTo("optimistic");
+        // The old timeout is read as the ack wait, unless the new key is set.
+        assertThat(config.ackWait()).isEqualTo(Duration.ofSeconds(2));
+
+        config = OutboxConfig.from(channel(Map.of(
+                "outbox.mode", "fallback",
+                "outbox.fallback.timeout", "PT2S",
+                "outbox.optimistic.ack-wait", "PT0.1S")));
+        assertThat(config.ackWait()).isEqualTo(Duration.ofMillis(100));
+    }
+
+    @Test
+    void optimisticModeRejectsOrderingAndBadDurations() {
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> OutboxConfig.from(channel(Map.of(
+                "outbox.mode", "optimistic", "outbox.ordering", "key"))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("outbox.ordering=none");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> OutboxConfig.from(channel(Map.of(
+                "outbox.mode", "optimistic", "outbox.optimistic.max-hold", "PT0S"))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("max-hold");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> OutboxConfig.from(channel(Map.of(
+                "outbox.mode", "eventually"))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("transactional, optimistic, fallback");
+    }
 }

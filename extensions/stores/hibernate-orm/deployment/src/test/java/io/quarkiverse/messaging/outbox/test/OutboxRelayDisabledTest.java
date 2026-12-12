@@ -1,6 +1,7 @@
 package io.quarkiverse.messaging.outbox.test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 import java.time.Duration;
 import java.util.List;
@@ -45,11 +46,8 @@ public class OutboxRelayDisabledTest {
         sender.send("stored-only");
 
         // Nothing should reach the connector
-        try {
-            Thread.sleep(500);
-        } catch (InterruptedException ignored) {
-        }
-        assertThat(collector.received()).isEmpty();
+        await().during(Duration.ofMillis(500)).atMost(Duration.ofSeconds(2))
+                .untilAsserted(() -> assertThat(collector.received()).isEmpty());
 
         // But the record should be in the database
         List<OutboxRecord> records = sender.claimFromStore();

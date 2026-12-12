@@ -21,6 +21,12 @@ public interface OutboxEmitter<T> extends EmitterType {
     /**
      * Stores the payload in the outbox table. The returned {@link Uni} completes when the record is written,
      * not when the broker acknowledges it.
+     * <p>
+     * In optimistic mode ({@code outbox.mode=optimistic}) the message is sent to the broker at once, and the record
+     * is written only if the broker has not acknowledged it when the transaction commits. In a JTA transaction the
+     * returned {@link Uni} completes once the message is sent, and the decision is taken at the commit. Otherwise it
+     * completes once the broker acknowledged the message, or once the record is written after
+     * {@code outbox.optimistic.ack-wait}.
      */
     Uni<Void> send(T payload);
 

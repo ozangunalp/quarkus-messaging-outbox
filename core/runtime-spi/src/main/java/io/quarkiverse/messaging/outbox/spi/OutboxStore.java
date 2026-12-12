@@ -21,6 +21,10 @@ public interface OutboxStore {
      * Writes the record in the caller's transaction. {@code afterCommit} is called once the transaction
      * commits, to signal the relay. The returned Uni completes when the record is written, not when it
      * is delivered.
+     * <p>
+     * A record that carries {@code claimedBy} and {@code claimedUntil} is written claimed: the relay skips it until
+     * the claim expires. Optimistic mode writes records this way to hold them while the direct send is pending (see
+     * {@link HoldingStore}). The store sets the record's {@code seq} once the record is inserted.
      */
     Uni<Void> persist(OutboxRecord record, Runnable afterCommit);
 
@@ -65,7 +69,8 @@ public interface OutboxStore {
      * <p>
      * With {@code acquire}, the caller does not hold the lease yet. If it obtains it, the same transaction clears
      * the claims on the channel's pending records: records claimed by a previous holder, or by the caller before it
-     * lost the lease, are then claimed again in order instead of being skipped until their claims expire.
+     * lost the lease, are then claimed again in order instead of being skipped until their claims expire. Holds
+     * ({@link HoldingStore#HOLDER_PREFIX}) are not claims of a relay, and are left alone.
      *
      * @return whether the caller holds the lease
      */

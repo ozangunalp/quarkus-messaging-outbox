@@ -4,8 +4,20 @@ import java.time.Duration;
 import java.util.Optional;
 
 import org.eclipse.microprofile.config.Config;
+import org.jboss.logging.Logger;
 
 public class OutboxConfig {
+
+    private static final Logger log = Logger.getLogger(OutboxConfig.class);
+
+    public static final String MODE_TRANSACTIONAL = "transactional";
+    public static final String MODE_OPTIMISTIC = "optimistic";
+    /** Deprecated alias of {@link #MODE_OPTIMISTIC}. */
+    private static final String MODE_FALLBACK = "fallback";
+
+    static final Duration DEFAULT_ACK_WAIT = Duration.ofMillis(50);
+    /** Just above the Kafka producer's default delivery timeout (2 minutes), after which it nacks. */
+    static final Duration DEFAULT_MAX_HOLD = Duration.ofMinutes(3);
 
     private final String store;
     private final String keyExtractor;
@@ -22,7 +34,9 @@ public class OutboxConfig {
     private final Duration retentionPeriod;
     private final Duration purgeInterval;
     private final String mode;
-    private final Duration fallbackTimeout;
+    private final Duration ackWait;
+    private final Duration maxHold;
+    private final String rollbackHandler;
 
     public OutboxConfig(int batchSize, int maxAttempts, Duration backoffInitial, Duration backoffMax,
             Duration pollInterval, Duration leaseDuration, String ordering, String retention, int maxInFlight) {
@@ -56,13 +70,22 @@ public class OutboxConfig {
             int maxInFlight, boolean relayEnabled, Duration retentionPeriod, Duration purgeInterval) {
         this(store, keyExtractor, batchSize, maxAttempts, backoffInitial, backoffMax, pollInterval, leaseDuration,
                 ordering, retention, maxInFlight, relayEnabled, retentionPeriod, purgeInterval,
-                "transactional", Duration.ofSeconds(5));
+                "transactional", DEFAULT_ACK_WAIT);
     }
 
     public OutboxConfig(String store, String keyExtractor, int batchSize, int maxAttempts, Duration backoffInitial,
             Duration backoffMax, Duration pollInterval, Duration leaseDuration, String ordering, String retention,
             int maxInFlight, boolean relayEnabled, Duration retentionPeriod, Duration purgeInterval,
-            String mode, Duration fallbackTimeout) {
+            String mode, Duration ackWait) {
+        this(store, keyExtractor, batchSize, maxAttempts, backoffInitial, backoffMax, pollInterval, leaseDuration,
+                ordering, retention, maxInFlight, relayEnabled, retentionPeriod, purgeInterval, mode, ackWait,
+                DEFAULT_MAX_HOLD, null);
+    }
+
+    public OutboxConfig(String store, String keyExtractor, int batchSize, int maxAttempts, Duration backoffInitial,
+            Duration backoffMax, Duration pollInterval, Duration leaseDuration, String ordering, String retention,
+            int maxInFlight, boolean relayEnabled, Duration retentionPeriod, Duration purgeInterval,
+            String mode, Duration ackWait, Duration maxHold, String rollbackHandler) {
         this.store = store;
         this.keyExtractor = keyExtractor;
         this.batchSize = batchSize;
@@ -78,7 +101,9 @@ public class OutboxConfig {
         this.retentionPeriod = retentionPeriod;
         this.purgeInterval = purgeInterval;
         this.mode = mode;
-        this.fallbackTimeout = fallbackTimeout;
+        this.ackWait = ackWait;
+        this.maxHold = maxHold;
+        this.rollbackHandler = rollbackHandler;
     }
 
     public static OutboxConfig defaults() {
@@ -91,15 +116,32 @@ public class OutboxConfig {
         if (config == null) {
             return defaults();
         }
-        String mode = config.getOptionalValue("outbox.mode", String.class).orElse("transactional");
-        requireOneOf("outbox.mode", mode, "transactional", "fallback");
-        boolean fallback = "fallback".equals(mode);
-        // Fallback mode cannot keep order: stored records are sent after later direct sends.
-        String ordering = config.getOptionalValue("outbox.ordering", String.class).orElse(fallback ? "none" : "strict");
+        String mode = mode(config);
+        boolean optimistic = MODE_OPTIMISTIC.equals(mode);
+        if (MODE_FALLBACK.equals(config.getOptionalValue("outbox.mode", String.class).orElse(null))) {
+            log.warnf("outbox.mode=fallback is deprecated and will be removed: it now runs optimistic mode. Set"
+                    + " outbox.mode=optimistic instead, and outbox.optimistic.ack-wait instead of"
+                    + " outbox.fallback.timeout");
+        }
+        // Optimistic mode cannot keep order: a stored record is sent after later direct sends.
+        String ordering = config.getOptionalValue("outbox.ordering", String.class)
+                .orElse(optimistic ? "none" : "strict");
         requireOneOf("outbox.ordering", ordering, "strict", "key", "none");
-        if (fallback && !"none".equals(ordering)) {
+        if (optimistic && !"none".equals(ordering)) {
             throw new IllegalArgumentException(
-                    "outbox.mode=fallback requires outbox.ordering=none, but it is set to '" + ordering + "'");
+                    "outbox.mode=optimistic requires outbox.ordering=none, but it is set to '" + ordering + "'");
+        }
+        Duration ackWait = config.getOptionalValue("outbox.optimistic.ack-wait", Duration.class)
+                // The old fallback timeout played the same role: how long to wait for the broker before storing.
+                .or(() -> config.getOptionalValue("outbox.fallback.timeout", Duration.class))
+                .orElse(DEFAULT_ACK_WAIT);
+        Duration maxHold = config.getOptionalValue("outbox.optimistic.max-hold", Duration.class)
+                .orElse(DEFAULT_MAX_HOLD);
+        if (ackWait.isNegative()) {
+            throw new IllegalArgumentException("outbox.optimistic.ack-wait must not be negative: " + ackWait);
+        }
+        if (maxHold.isNegative() || maxHold.isZero()) {
+            throw new IllegalArgumentException("outbox.optimistic.max-hold must be positive: " + maxHold);
         }
         requireOneOf("outbox.retention.mode", config.getOptionalValue("outbox.retention.mode", String.class).orElse("delete"),
                 "delete", "keep");
@@ -109,6 +151,11 @@ public class OutboxConfig {
             throw new IllegalArgumentException("outbox.remove-after-insert=true requires outbox.relay.enabled=false:"
                     + " the record is deleted in the transaction that writes it, so only an external change data"
                     + " capture relay, reading the transaction log, can deliver it");
+        }
+        if (optimistic && removeAfterInsert(config)) {
+            // A held record is in the transaction log as soon as it is written: CDC would send it at once.
+            throw new IllegalArgumentException("outbox.mode=optimistic does not support outbox.remove-after-insert:"
+                    + " change data capture ignores the holds of optimistic mode");
         }
         return new OutboxConfig(
                 config.getOptionalValue("outbox.store", String.class).orElse(null),
@@ -126,7 +173,20 @@ public class OutboxConfig {
                 config.getOptionalValue("outbox.retention.period", Duration.class).orElse(Duration.ofDays(7)),
                 config.getOptionalValue("outbox.retention.purge-interval", Duration.class).orElse(Duration.ofHours(1)),
                 mode,
-                config.getOptionalValue("outbox.fallback.timeout", Duration.class).orElse(Duration.ofSeconds(5)));
+                ackWait,
+                maxHold,
+                config.getOptionalValue("outbox.optimistic.rollback-handler", String.class).orElse(null));
+    }
+
+    /**
+     * The value of {@code outbox.mode}: {@code transactional} or {@code optimistic}. The deprecated {@code fallback}
+     * reads as {@code optimistic}.
+     */
+    public static String mode(Config config) {
+        String mode = config == null ? MODE_TRANSACTIONAL
+                : config.getOptionalValue("outbox.mode", String.class).orElse(MODE_TRANSACTIONAL);
+        requireOneOf("outbox.mode", mode, MODE_TRANSACTIONAL, MODE_OPTIMISTIC, MODE_FALLBACK);
+        return MODE_FALLBACK.equals(mode) ? MODE_OPTIMISTIC : mode;
     }
 
     /**
@@ -211,11 +271,22 @@ public class OutboxConfig {
         return mode;
     }
 
-    public Duration fallbackTimeout() {
-        return fallbackTimeout;
+    /** How long the commit, or {@code send()} without a JTA transaction, waits for the direct send's outcome. */
+    public Duration ackWait() {
+        return ackWait;
     }
 
-    public boolean isFallback() {
-        return "fallback".equals(mode);
+    /** How long a record stays held while its direct send has no outcome, before the relay sends it. */
+    public Duration maxHold() {
+        return maxHold;
+    }
+
+    /** The {@code @Identifier} of the {@code OptimisticRollbackHandler} bean, if one is configured. */
+    public Optional<String> rollbackHandler() {
+        return Optional.ofNullable(rollbackHandler);
+    }
+
+    public boolean isOptimistic() {
+        return MODE_OPTIMISTIC.equals(mode);
     }
 }

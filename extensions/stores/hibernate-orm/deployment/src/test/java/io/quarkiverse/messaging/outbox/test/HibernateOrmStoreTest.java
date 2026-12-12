@@ -30,6 +30,7 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 import io.quarkiverse.messaging.outbox.OutboxEmitter;
 import io.quarkiverse.messaging.outbox.hibernate.orm.HibernateOrmOutboxStore;
 import io.quarkiverse.messaging.outbox.spi.ClaimRequest;
+import io.quarkiverse.messaging.outbox.spi.HoldingStore;
 import io.quarkiverse.messaging.outbox.spi.LeaseLostException;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecord;
 import io.quarkiverse.messaging.outbox.spi.OutboxStore;
@@ -176,15 +177,9 @@ public class HibernateOrmStoreTest {
         store.claim(new ClaimRequest(1, Duration.ofMillis(1), true, Set.of()))
                 .await().indefinitely();
 
-        try {
-            Thread.sleep(50);
-        } catch (InterruptedException ignored) {
-        }
-
-        List<OutboxRecord> reclaimed = store.claim(
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(store.claim(
                 new ClaimRequest(10, Duration.ofSeconds(30), true, Set.of()))
-                .await().indefinitely();
-        assertThat(reclaimed).hasSize(1);
+                .await().indefinitely()).hasSize(1));
     }
 
     // --- S8: retry → not claimable before next attempt time ---
@@ -379,11 +374,8 @@ public class HibernateOrmStoreTest {
                 new ClaimRequest(1, Duration.ofSeconds(30), true, Set.of()))
                 .await().indefinitely();
 
-        // Wait for relay-1's lease to expire
-        Thread.sleep(50);
-
-        // relay-2 takes over the lease
-        store2.holdLease(Duration.ofSeconds(30)).await().indefinitely();
+        // relay-2 takes over the lease once relay-1's has expired
+        awaitTakeOver(store2, false);
 
         // relay-1 tries to deliver → should fail with LeaseLostException
         try {
@@ -406,13 +398,11 @@ public class HibernateOrmStoreTest {
         service.persistInTransaction(store1, "msg-2");
         service.persistInTransaction(store1, "msg-3");
 
-        // relay-1 acquires a short lease and claims records. Long enough to still hold when relay-2 tries, on a
-        // slow database too.
+        // relay-1 acquires a short lease and claims records
         store1.holdLease(Duration.ofSeconds(1)).await().indefinitely();
         List<OutboxRecord> claimed1 = store1.claim(
                 new ClaimRequest(10, Duration.ofSeconds(1), true, Set.of()))
                 .await().indefinitely();
-        Instant claimsExpire = Instant.now().plusSeconds(1);
         assertThat(claimed1).hasSize(3);
 
         // relay-2 cannot claim while relay-1's lease is active
@@ -424,10 +414,9 @@ public class HibernateOrmStoreTest {
                 new ClaimRequest(10, Duration.ofSeconds(30), true, Set.of()))
                 .await().indefinitely()).isInstanceOf(LeaseLostException.class);
 
-        // relay-2 takes over the lease once relay-1's has expired, then waits for the claims to expire too
-        await().atMost(Duration.ofSeconds(5))
-                .until(() -> store2.holdLease(Duration.ofSeconds(30)).await().indefinitely());
-        await().atMost(Duration.ofSeconds(5)).until(() -> Instant.now().isAfter(claimsExpire));
+        // relay-2 takes over the lease once relay-1's has expired, and its claims with it
+        awaitTakeOver(store2, false);
+        await().atMost(Duration.ofSeconds(5)).until(() -> service.allClaimsExpired());
 
         // relay-2 claims the expired records
         List<OutboxRecord> claimed2After = store2.claim(
@@ -497,11 +486,10 @@ public class HibernateOrmStoreTest {
         List<OutboxRecord> claimed = store1.claim(
                 new ClaimRequest(1, Duration.ofSeconds(30), true, Set.of()))
                 .await().indefinitely();
-        Thread.sleep(50);
         OutboxRecord record = claimed.get(0);
 
         // relay-2 takes over
-        store2.holdLease(Duration.ofSeconds(30)).await().indefinitely();
+        awaitTakeOver(store2, false);
 
         // Every write by relay-1 should fail
         assertLeaseLost(() -> store1.delivered(record, false).await().indefinitely());
@@ -601,8 +589,14 @@ public class HibernateOrmStoreTest {
         assertThat(raceForLease(owners, Duration.ofMillis(200))).isEqualTo(1);
 
         // The lease has expired: every owner tries to take it over.
-        Thread.sleep(400);
+        await().atMost(Duration.ofSeconds(5)).until(() -> service.leaseExpired());
         assertThat(raceForLease(owners, Duration.ofSeconds(30))).isEqualTo(1);
+    }
+
+    /** Waits for the current lease to expire, and takes it over. */
+    private static void awaitTakeOver(OutboxStore store, boolean acquire) {
+        await().atMost(Duration.ofSeconds(5))
+                .until(() -> store.holdLease(Duration.ofSeconds(30), acquire).await().indefinitely());
     }
 
     /** Calls holdLease on every store at the same moment, and returns how many got the lease. */
@@ -713,8 +707,7 @@ public class HibernateOrmStoreTest {
         assertThat(first).extracting(r -> new String(r.getPayload())).containsExactly("m-0", "m-1", "m-2", "m-3", "m-4");
 
         // relay-a stops renewing, as if it crashed: its lease expires, its claims do not.
-        Thread.sleep(300);
-        assertThat(b.holdLease(Duration.ofSeconds(30), true).await().indefinitely()).isTrue();
+        awaitTakeOver(b, true);
 
         assertThatThrownBy(() -> a.claim(new ClaimRequest(5, Duration.ofSeconds(30), false, Set.of()))
                 .await().indefinitely()).isInstanceOf(LeaseLostException.class);
@@ -738,6 +731,95 @@ public class HibernateOrmStoreTest {
         assertThat(store.stats().await().indefinitely().pending()).isZero();
         assertThat(store.claim(new ClaimRequest(10, Duration.ofSeconds(30), false, Set.of())).await().indefinitely())
                 .isEmpty();
+    }
+
+    // --- S25-S29: optimistic holds, keyed by seq ---
+
+    private static final ClaimRequest CLAIM_ALL = new ClaimRequest(10, Duration.ofSeconds(30), true, Set.of());
+    private static final String HOLDER = HoldingStore.HOLDER_PREFIX + "a";
+
+    @Test
+    void s25_aHeldRecordIsNotClaimed_andEndingTheHoldOnAnAckDeletesIt() {
+        OutboxStore store = service.createStore();
+        HoldingStore holding = (HoldingStore) store;
+        OutboxRecord held = service.persistHeld(store, "held", HOLDER, Instant.now().plusSeconds(30));
+
+        assertThat(store.claim(CLAIM_ALL).await().indefinitely()).isEmpty();
+
+        assertThat(holding.endHold(held.getSeq(), HOLDER, true, false).await().indefinitely()).isTrue();
+        assertThat(service.findRecord(held.getId())).isNull();
+        // Ending it again finds nothing.
+        assertThat(holding.endHold(held.getSeq(), HOLDER, true, false).await().indefinitely()).isFalse();
+    }
+
+    @Test
+    void s26_endingTheHoldOnANackReleasesTheRecordToTheRelay() {
+        OutboxStore store = service.createStore();
+        OutboxRecord held = service.persistHeld(store, "held", HOLDER, Instant.now().plusSeconds(30));
+
+        assertThat(((HoldingStore) store).endHold(held.getSeq(), HOLDER, false, false).await().indefinitely())
+                .isTrue();
+
+        List<OutboxRecord> claimed = store.claim(CLAIM_ALL).await().indefinitely();
+        assertThat(claimed).extracting(OutboxRecord::getId).containsExactly(held.getId());
+    }
+
+    @Test
+    void s26b_endingTheHoldOnAnAckWithKeepMarksTheRecordSent() {
+        OutboxStore store = service.createStore();
+        OutboxRecord held = service.persistHeld(store, "held", HOLDER, Instant.now().plusSeconds(30));
+
+        assertThat(((HoldingStore) store).endHold(held.getSeq(), HOLDER, true, true).await().indefinitely())
+                .isTrue();
+
+        OutboxRecordEntity entity = service.findRecord(held.getId());
+        assertThat(entity.getStatus()).isEqualTo(OutboxRecord.STATUS_SENT);
+        assertThat(entity.getClaimedBy()).isNull();
+    }
+
+    @Test
+    void s27_anotherHolderOrAnExpiredHoldMatchesNothing() {
+        OutboxStore store = service.createStore();
+        HoldingStore holding = (HoldingStore) store;
+        OutboxRecord live = service.persistHeld(store, "live", HOLDER, Instant.now().plusSeconds(30));
+        OutboxRecord expired = service.persistHeld(store, "expired", HOLDER, Instant.now().minusSeconds(1));
+
+        String other = HoldingStore.HOLDER_PREFIX + "b";
+        assertThat(holding.endHold(live.getSeq(), other, true, false).await().indefinitely()).isFalse();
+        assertThat(holding.endHold(expired.getSeq(), HOLDER, true, false).await().indefinitely()).isFalse();
+        assertThat(service.findRecord(live.getId())).isNotNull();
+        // The expired hold is the relay's now.
+        assertThat(store.claim(CLAIM_ALL).await().indefinitely()).extracting(OutboxRecord::getId)
+                .containsExactly(expired.getId());
+    }
+
+    @Test
+    void s28_renewHoldsExtendsOnlyTheHoldersClaims() {
+        OutboxStore store = service.createStore();
+        Instant soon = Instant.now().plusSeconds(5);
+        OutboxRecord mine = service.persistHeld(store, "mine", HOLDER, soon);
+        OutboxRecord theirs = service.persistHeld(store, "theirs", HoldingStore.HOLDER_PREFIX + "b", soon);
+
+        ((HoldingStore) store).renewHolds(List.of(mine.getSeq(), theirs.getSeq()), HOLDER, Duration.ofMinutes(5))
+                .await().indefinitely();
+
+        assertThat(service.findRecord(mine.getId()).getClaimedUntil()).isAfter(Instant.now().plusSeconds(60));
+        assertThat(service.findRecord(theirs.getId()).getClaimedUntil()).isBefore(Instant.now().plusSeconds(60));
+    }
+
+    @Test
+    void s29_takingTheLeaseClearsRelayClaimsButLeavesHolds() {
+        OutboxStore previousOwner = service.createStoreWithId("relay-old");
+        service.persistInTransaction(previousOwner, "claimed");
+        List<OutboxRecord> claimed = previousOwner.claim(CLAIM_ALL).await().indefinitely();
+        assertThat(claimed).hasSize(1);
+        OutboxRecord held = service.persistHeld(previousOwner, "held", HOLDER, Instant.now().plusSeconds(30));
+
+        OutboxStore newOwner = service.createStoreWithId("relay-new");
+        assertThat(newOwner.holdLease(Duration.ofSeconds(30), true).await().indefinitely()).isTrue();
+
+        assertThat(service.findRecord(claimed.get(0).getId()).getClaimedBy()).isNull();
+        assertThat(service.findRecord(held.getId()).getClaimedBy()).isEqualTo(HOLDER);
     }
 
     @ApplicationScoped
@@ -802,6 +884,22 @@ public class HibernateOrmStoreTest {
         }
 
         @Transactional
+        public boolean leaseExpired() {
+            return sessionFactory.getCurrentSession()
+                    .createQuery("select count(*) from OutboxLeaseEntity where expiresAt >= :now", Long.class)
+                    .setParameter("now", Instant.now())
+                    .getSingleResult() == 0;
+        }
+
+        @Transactional
+        public boolean allClaimsExpired() {
+            return sessionFactory.getCurrentSession()
+                    .createQuery("select count(*) from OutboxRecordEntity where claimedUntil >= :now", Long.class)
+                    .setParameter("now", Instant.now())
+                    .getSingleResult() == 0;
+        }
+
+        @Transactional
         public void persistThenRollback(OutboxStore store, String payload) {
             persistThenRollback(store, payload, () -> {
             });
@@ -853,6 +951,29 @@ public class HibernateOrmStoreTest {
                     .createSelectionQuery("select attempts from OutboxRecordEntity where outboxId = :id", Integer.class)
                     .setParameter("id", outboxId)
                     .getSingleResult();
+        }
+
+        @Transactional
+        public OutboxRecord persistHeld(OutboxStore store, String payload, String holder, Instant until) {
+            OutboxRecord record = new OutboxRecord();
+            record.setId(UUID.randomUUID());
+            record.setChannel("test-channel");
+            record.setPayload(payload.getBytes());
+            record.setPayloadType("java.lang.String");
+            record.setStatus(OutboxRecord.STATUS_PENDING);
+            record.setClaimedBy(holder);
+            record.setClaimedUntil(until);
+            store.persist(record, () -> {
+            }).await().indefinitely();
+            return record;
+        }
+
+        @Transactional
+        public OutboxRecordEntity findRecord(UUID outboxId) {
+            return sessionFactory.getCurrentSession()
+                    .createSelectionQuery("from OutboxRecordEntity where outboxId = :id", OutboxRecordEntity.class)
+                    .setParameter("id", outboxId)
+                    .getSingleResultOrNull();
         }
 
         @Transactional
