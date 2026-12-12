@@ -1,7 +1,6 @@
 package io.quarkiverse.messaging.outbox.runtime.relay;
 
 import java.time.Clock;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Set;
@@ -119,7 +118,7 @@ public final class PollingRecordSource implements OutboxRecordSource {
                         .onFailure().invoke(e -> log.warnf(e, "Failed to release records on channel '%s'", channel))
                         .onFailure().recoverWithNull();
         return release
-                .chain(() -> Uni.createFrom().<Boolean> deferred(() -> store.holdLease(Duration.ZERO))
+                .chain(() -> Uni.createFrom().<Void> deferred(store::releaseLease)
                         .onFailure().invoke(e -> log.warnf(e, "Failed to give up the lease on channel '%s'", channel))
                         .onFailure().recoverWithNull())
                 .replaceWithVoid();
@@ -215,7 +214,9 @@ public final class PollingRecordSource implements OutboxRecordSource {
         // claim() waits for leaseHeld, which is set below.
         boolean acquire = !leaseHeld;
         leaseRequestPending = true;
-        Uni.createFrom().<Boolean> deferred(() -> store.holdLease(config.leaseDuration(), acquire))
+        Uni.createFrom().<Boolean> deferred(() -> acquire
+                ? store.acquireLease(config.leaseDuration())
+                : store.renewLease(config.leaseDuration()))
                 .emitOn(context)
                 .subscribe().with(
                         held -> {

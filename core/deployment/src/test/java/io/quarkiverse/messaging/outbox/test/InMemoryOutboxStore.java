@@ -15,6 +15,7 @@ import io.quarkiverse.messaging.outbox.spi.LeaseLostException;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecord;
 import io.quarkiverse.messaging.outbox.spi.OutboxStats;
 import io.quarkiverse.messaging.outbox.spi.OutboxStore;
+import io.quarkiverse.messaging.outbox.spi.OutboxWrite;
 import io.smallrye.mutiny.Uni;
 
 public class InMemoryOutboxStore implements OutboxStore {
@@ -57,7 +58,9 @@ public class InMemoryOutboxStore implements OutboxStore {
     }
 
     @Override
-    public Uni<Void> persist(OutboxRecord record, Runnable afterCommit) {
+    public Uni<Void> write(OutboxWrite request) {
+        OutboxRecord record = request.record();
+        Runnable afterCommit = request.afterCommit();
         addPending(record);
         afterCommit.run();
         return Uni.createFrom().voidItem();
@@ -169,7 +172,21 @@ public class InMemoryOutboxStore implements OutboxStore {
     }
 
     @Override
-    public Uni<Boolean> holdLease(Duration lease, boolean acquire) {
+    public Uni<Boolean> acquireLease(Duration lease) {
+        return holdLease(lease, true);
+    }
+
+    @Override
+    public Uni<Boolean> renewLease(Duration lease) {
+        return holdLease(lease, false);
+    }
+
+    @Override
+    public Uni<Void> releaseLease() {
+        return holdLease(Duration.ZERO, false).replaceWithVoid();
+    }
+
+    private Uni<Boolean> holdLease(Duration lease, boolean acquire) {
         if (lease.isZero()) {
             if (ownerId.equals(leaseState.owner)) {
                 leaseState.owner = null;

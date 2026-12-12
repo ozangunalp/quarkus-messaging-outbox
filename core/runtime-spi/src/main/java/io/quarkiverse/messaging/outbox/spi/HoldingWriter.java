@@ -6,8 +6,9 @@ import java.util.Collection;
 import io.smallrye.mutiny.Uni;
 
 /**
- * What optimistic mode needs from a store, on top of {@link OutboxStore}. A channel with
- * {@code outbox.mode=optimistic} fails at startup when its store does not implement it.
+ * What optimistic mode needs from a store, on top of {@link OutboxWriter}. A channel with
+ * {@code outbox.mode=optimistic} fails at startup when its store does not implement it. The channel's relay must
+ * also be enabled, and its record source must honour claims, since that is what keeps a held record from being sent.
  * <p>
  * Optimistic mode sends each message to the broker at once, and writes the record only when the broker has not
  * acked it in time. A record written while the send has no outcome yet is <em>held</em>: written claimed by a
@@ -15,9 +16,9 @@ import io.smallrye.mutiny.Uni;
  * while the send is pending, and ends it once the send has an outcome. If the hold expires, the relay sends the
  * record.
  * <p>
- * Holds are identified by the record's {@code seq}, the store's own key, which {@link OutboxStore#persist} sets.
+ * Holds are identified by the record's {@code seq}, the store's own key, which {@link OutboxWriter#write} sets.
  */
-public interface HoldingStore {
+public interface HoldingWriter extends OutboxWriter {
 
     /**
      * The start of every holder name. A hold is not the claim of a relay: taking over a channel's lease clears
@@ -33,7 +34,7 @@ public interface HoldingStore {
      * <p>
      * Returns {@code false} when there is no transaction to hook into and the store accepts writes outside one: the
      * emitter then waits for the outcome in {@code send()}, and writes the record, if needed, through
-     * {@link OutboxStore#persist}. Throws when a transaction is required but there is none, or when the transaction
+     * {@link OutboxWriter#write}. Throws when a transaction is required but there is none, or when the transaction
      * is no longer active. Stores whose transactions offer no completion callbacks, such as Hibernate Reactive, keep
      * the default, which returns {@code false}.
      */

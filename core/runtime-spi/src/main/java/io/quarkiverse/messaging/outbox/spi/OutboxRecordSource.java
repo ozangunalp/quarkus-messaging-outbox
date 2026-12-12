@@ -125,5 +125,15 @@ public interface OutboxRecordSource {
     interface Factory {
 
         OutboxRecordSource create(OutboxRecordSourceContext context);
+
+        /**
+         * Whether the source skips records claimed by someone else until their claims expire. Optimistic mode holds
+         * records by writing them claimed, so a channel with {@code outbox.mode=optimistic} is refused at startup
+         * when its source does not. A source that reads the transaction log, for example, sees a held record as soon
+         * as it is written.
+         */
+        default boolean respectsClaims() {
+            return false;
+        }
     }
 }

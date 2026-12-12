@@ -106,6 +106,12 @@ public class OutboxConfig {
         this.rollbackHandler = rollbackHandler;
     }
 
+    private OutboxConfig withRelayDisabled() {
+        return new OutboxConfig(store, keyExtractor, batchSize, maxAttempts, backoffInitial, backoffMax, pollInterval,
+                leaseDuration, ordering, retention, maxInFlight, false, retentionPeriod, purgeInterval, mode, ackWait,
+                maxHold, rollbackHandler);
+    }
+
     public static OutboxConfig defaults() {
         return new OutboxConfig(null, null, 100, -1, Duration.ofSeconds(1), Duration.ofMinutes(1),
                 Duration.ofSeconds(5), Duration.ofSeconds(30), "strict", "delete", 1024, true,
@@ -113,8 +119,18 @@ public class OutboxConfig {
     }
 
     public static OutboxConfig from(Config config) {
+        return from(config, false);
+    }
+
+    /**
+     * Reads the channel's configuration.
+     *
+     * @param writeOnly the channel's store is write-only: the relay is disabled unless {@code outbox.relay.enabled}
+     *        says otherwise, which the emitter factory then refuses
+     */
+    public static OutboxConfig from(Config config, boolean writeOnly) {
         if (config == null) {
-            return defaults();
+            return writeOnly ? defaults().withRelayDisabled() : defaults();
         }
         String mode = mode(config);
         boolean optimistic = MODE_OPTIMISTIC.equals(mode);
@@ -145,7 +161,7 @@ public class OutboxConfig {
         }
         requireOneOf("outbox.retention.mode", config.getOptionalValue("outbox.retention.mode", String.class).orElse("delete"),
                 "delete", "keep");
-        boolean relayEnabled = config.getOptionalValue("outbox.relay.enabled", Boolean.class).orElse(true);
+        boolean relayEnabled = config.getOptionalValue("outbox.relay.enabled", Boolean.class).orElse(!writeOnly);
         if (removeAfterInsert(config) && relayEnabled) {
             // The relay needs the row: polling claims it, and the Debezium source keeps its progress in it.
             throw new IllegalArgumentException("outbox.remove-after-insert=true requires outbox.relay.enabled=false:"
@@ -169,7 +185,7 @@ public class OutboxConfig {
                 ordering,
                 config.getOptionalValue("outbox.retention.mode", String.class).orElse("delete"),
                 config.getOptionalValue("outbox.max-in-flight", Integer.class).orElse(1024),
-                config.getOptionalValue("outbox.relay.enabled", Boolean.class).orElse(true),
+                relayEnabled,
                 config.getOptionalValue("outbox.retention.period", Duration.class).orElse(Duration.ofDays(7)),
                 config.getOptionalValue("outbox.retention.purge-interval", Duration.class).orElse(Duration.ofHours(1)),
                 mode,

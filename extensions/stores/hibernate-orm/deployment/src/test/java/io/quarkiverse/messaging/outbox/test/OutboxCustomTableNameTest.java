@@ -24,6 +24,7 @@ import io.quarkiverse.messaging.outbox.spi.ClaimRequest;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecord;
 import io.quarkiverse.messaging.outbox.spi.OutboxStore;
 import io.quarkiverse.messaging.outbox.spi.OutboxStoreContext;
+import io.quarkiverse.messaging.outbox.spi.OutboxWrite;
 import io.quarkus.test.QuarkusExtensionTest;
 
 public class OutboxCustomTableNameTest {
@@ -71,7 +72,7 @@ public class OutboxCustomTableNameTest {
     @Test
     void leaseCustomTableNameIsUsed() {
         OutboxStore store = service.createStore();
-        boolean acquired = store.holdLease(Duration.ofSeconds(10)).await().indefinitely();
+        boolean acquired = store.renewLease(Duration.ofSeconds(10)).await().indefinitely();
         assertThat(acquired).isTrue();
 
         Long count = service.countInCustomLeaseTable();
@@ -106,7 +107,7 @@ public class OutboxCustomTableNameTest {
             record.setPayload(payload.getBytes());
             record.setPayloadType("java.lang.String");
             record.setStatus(OutboxRecord.STATUS_PENDING);
-            store.persist(record, afterCommit).await().indefinitely();
+            store.write(OutboxWrite.of(record, afterCommit)).await().indefinitely();
         }
 
         @Transactional

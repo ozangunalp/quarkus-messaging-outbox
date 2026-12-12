@@ -15,6 +15,7 @@ import io.quarkiverse.messaging.outbox.spi.ClaimRequest;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecord;
 import io.quarkiverse.messaging.outbox.spi.OutboxStats;
 import io.quarkiverse.messaging.outbox.spi.OutboxStore;
+import io.quarkiverse.messaging.outbox.spi.OutboxWrite;
 import io.quarkus.arc.Unremovable;
 import io.smallrye.common.annotation.Identifier;
 import io.smallrye.mutiny.Uni;
@@ -42,8 +43,13 @@ public class LostFirstAckStore implements OutboxStore {
     }
 
     @Override
-    public Uni<Void> persist(OutboxRecord record, Runnable afterCommit) {
-        return delegate.persist(record, afterCommit);
+    public Uni<Void> write(OutboxWrite request) {
+        return delegate.write(request);
+    }
+
+    @Override
+    public Set<Feature> features() {
+        return delegate.features();
     }
 
     @Override
@@ -72,8 +78,18 @@ public class LostFirstAckStore implements OutboxStore {
     }
 
     @Override
-    public Uni<Boolean> holdLease(Duration lease, boolean acquire) {
-        return delegate.holdLease(lease, acquire);
+    public Uni<Boolean> acquireLease(Duration lease) {
+        return delegate.acquireLease(lease);
+    }
+
+    @Override
+    public Uni<Boolean> renewLease(Duration lease) {
+        return delegate.renewLease(lease);
+    }
+
+    @Override
+    public Uni<Void> releaseLease() {
+        return delegate.releaseLease();
     }
 
     @Override

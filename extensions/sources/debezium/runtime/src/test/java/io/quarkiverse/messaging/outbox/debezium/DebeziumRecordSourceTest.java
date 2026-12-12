@@ -34,6 +34,7 @@ import io.quarkiverse.messaging.outbox.spi.OutboxRecordSource;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecordSourceContext;
 import io.quarkiverse.messaging.outbox.spi.OutboxStats;
 import io.quarkiverse.messaging.outbox.spi.OutboxStore;
+import io.quarkiverse.messaging.outbox.spi.OutboxWrite;
 import io.smallrye.mutiny.Uni;
 import io.smallrye.mutiny.subscription.Cancellable;
 import io.vertx.core.json.JsonObject;
@@ -366,7 +367,21 @@ class DebeziumRecordSourceTest {
         volatile int updates;
 
         @Override
-        public Uni<Boolean> holdLease(Duration lease, boolean acquire) {
+        public Uni<Boolean> acquireLease(Duration lease) {
+            return holdLease(lease, true);
+        }
+
+        @Override
+        public Uni<Boolean> renewLease(Duration lease) {
+            return holdLease(lease, false);
+        }
+
+        @Override
+        public Uni<Void> releaseLease() {
+            return holdLease(Duration.ZERO, false).replaceWithVoid();
+        }
+
+        private Uni<Boolean> holdLease(Duration lease, boolean acquire) {
             return Uni.createFrom().item(lease.isZero() || leaseHeld);
         }
 
@@ -391,7 +406,9 @@ class DebeziumRecordSourceTest {
         }
 
         @Override
-        public Uni<Void> persist(OutboxRecord record, Runnable afterCommit) {
+        public Uni<Void> write(OutboxWrite request) {
+            OutboxRecord record = request.record();
+            Runnable afterCommit = request.afterCommit();
             throw new UnsupportedOperationException();
         }
 

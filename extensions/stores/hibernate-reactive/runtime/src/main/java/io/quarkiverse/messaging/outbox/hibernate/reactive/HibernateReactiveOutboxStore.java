@@ -4,7 +4,9 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executor;
 import java.util.function.Supplier;
@@ -13,12 +15,13 @@ import org.hibernate.LockMode;
 import org.hibernate.reactive.mutiny.Mutiny;
 
 import io.quarkiverse.messaging.outbox.spi.ClaimRequest;
-import io.quarkiverse.messaging.outbox.spi.HoldingStore;
+import io.quarkiverse.messaging.outbox.spi.HoldingWriter;
 import io.quarkiverse.messaging.outbox.spi.LeaseLostException;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecord;
 import io.quarkiverse.messaging.outbox.spi.OutboxStats;
 import io.quarkiverse.messaging.outbox.spi.OutboxStore;
 import io.quarkiverse.messaging.outbox.spi.OutboxStoreContext;
+import io.quarkiverse.messaging.outbox.spi.OutboxWrite;
 import io.quarkiverse.messaging.outbox.store.persistence.OutboxLeaseEntity;
 import io.quarkiverse.messaging.outbox.store.persistence.OutboxRecordEntity;
 import io.quarkus.reactive.transaction.runtime.TransactionalInterceptorBase;
@@ -29,7 +32,7 @@ import io.smallrye.mutiny.Uni;
 import io.vertx.core.Context;
 import io.vertx.core.Vertx;
 
-public class HibernateReactiveOutboxStore implements OutboxStore, HoldingStore {
+public class HibernateReactiveOutboxStore implements OutboxStore, HoldingWriter {
 
     private final Mutiny.SessionFactory sf;
     private final Supplier<Mutiny.Session> transactionalSession;
@@ -48,7 +51,7 @@ public class HibernateReactiveOutboxStore implements OutboxStore, HoldingStore {
     /**
      * @param transactionalSession the CDI {@code Mutiny.Session}, bound to the current reactive {@code @Transactional}
      *        transaction; {@code null} when it is not available
-     * @param requireTransaction fail {@code persist} when the caller has no active transaction, instead of writing
+     * @param requireTransaction fail {@code write} when the caller has no active transaction, instead of writing
      *        the record in a transaction of its own
      */
     public HibernateReactiveOutboxStore(Mutiny.SessionFactory sf, Supplier<Mutiny.Session> transactionalSession,
@@ -103,15 +106,23 @@ public class HibernateReactiveOutboxStore implements OutboxStore, HoldingStore {
      * close the interceptor's connection while its transaction is live (HR000090).</li>
      * <li>Otherwise {@code sf.withSession} returns the session the caller opened on this context
      * ({@code sf.withTransaction}, {@code @WithTransaction}). If it has an active transaction, the record joins
-     * it. If not, {@code persist} fails, or, with {@code require-transaction=false}, writes the record in a
+     * it. If not, {@code write} fails, or, with {@code require-transaction=false}, writes the record in a
      * transaction of its own.</li>
      * </ul>
      * Under {@code @Transactional} the commit happens after this method returns and the interceptor offers no
      * after-commit hook to the store, so the relay is signalled before the commit. If the relay claims before
      * the commit is visible, the record is picked up by the next poll.
      */
+    /** No commit hook: a Hibernate Reactive transaction offers no completion callback to the store. */
     @Override
-    public Uni<Void> persist(OutboxRecord record, Runnable afterCommit) {
+    public Set<Feature> features() {
+        return EnumSet.of(Feature.REMOVE_AFTER_INSERT);
+    }
+
+    @Override
+    public Uni<Void> write(OutboxWrite request) {
+        OutboxRecord record = request.record();
+        Runnable afterCommit = request.afterCommit();
         OutboxRecordEntity entity = toEntity(record);
         Uni<Void> write;
         if (inReactiveTransactional()) {
@@ -361,7 +372,25 @@ public class HibernateReactiveOutboxStore implements OutboxStore, HoldingStore {
     }
 
     @Override
-    public Uni<Boolean> holdLease(Duration lease, boolean acquire) {
+    public Uni<Boolean> acquireLease(Duration lease) {
+        return holdLease(lease, true);
+    }
+
+    @Override
+    public Uni<Boolean> renewLease(Duration lease) {
+        return holdLease(lease, false);
+    }
+
+    @Override
+    public Uni<Void> releaseLease() {
+        return holdLease(Duration.ZERO, false).replaceWithVoid();
+    }
+
+    /**
+     * Acquires or renews the channel lease, or gives it up when {@code lease} is zero. Acquiring clears the relay
+     * claims on the channel's pending records in the same transaction.
+     */
+    private Uni<Boolean> holdLease(Duration lease, boolean acquire) {
         String ch = context.getChannel();
         String owner = context.getRelayInstanceId();
         if (lease.isZero()) {
@@ -457,7 +486,7 @@ public class HibernateReactiveOutboxStore implements OutboxStore, HoldingStore {
                         + " where channel = :channel and status = :status and claimedBy is not null"
                         // Holds belong to an optimistic emitter, not to a relay.
                         + " and claimedBy not like :holds")
-                .setParameter("holds", HoldingStore.HOLDER_PREFIX + "%")
+                .setParameter("holds", HoldingWriter.HOLDER_PREFIX + "%")
                 .setParameter("channel", context.getChannel())
                 .setParameter("status", OutboxRecord.STATUS_PENDING)
                 .executeUpdate()

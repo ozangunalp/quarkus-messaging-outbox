@@ -26,11 +26,12 @@ import io.quarkiverse.messaging.outbox.OutboxMetadata;
 import io.quarkiverse.messaging.outbox.runtime.OutboxConfig;
 import io.quarkiverse.messaging.outbox.runtime.OutboxEmitterImpl;
 import io.quarkiverse.messaging.outbox.spi.ClaimRequest;
-import io.quarkiverse.messaging.outbox.spi.HoldingStore;
+import io.quarkiverse.messaging.outbox.spi.HoldingWriter;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecord;
 import io.quarkiverse.messaging.outbox.spi.OutboxRecordMapper;
 import io.quarkiverse.messaging.outbox.spi.OutboxStats;
 import io.quarkiverse.messaging.outbox.spi.OutboxStore;
+import io.quarkiverse.messaging.outbox.spi.OutboxWrite;
 import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
 
@@ -129,7 +130,7 @@ class OptimisticEmitterTest {
         store.commit();
 
         OutboxRecord record = store.only();
-        assertThat(record.getClaimedBy()).startsWith(HoldingStore.HOLDER_PREFIX);
+        assertThat(record.getClaimedBy()).startsWith(HoldingWriter.HOLDER_PREFIX);
         assertThat(record.getClaimedUntil()).isAfter(Instant.now());
 
         sent.get(0).ack();
@@ -140,7 +141,7 @@ class OptimisticEmitterTest {
     void noOutcomeAtTheCommit_thenANackReleasesTheRecordToTheRelay() {
         jtaEmitter().sendAndAwait("a");
         store.commit();
-        assertThat(store.only().getClaimedBy()).startsWith(HoldingStore.HOLDER_PREFIX);
+        assertThat(store.only().getClaimedBy()).startsWith(HoldingWriter.HOLDER_PREFIX);
 
         sent.get(0).nack(new RuntimeException("late failure"));
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(store.only().getClaimedBy()).isNull());
@@ -159,7 +160,7 @@ class OptimisticEmitterTest {
     void noOutcomeWithinMaxHoldReleasesTheRecordToTheRelay() {
         emitter(true, SHORT_WAIT, Duration.ofMillis(300), true).sendAndAwait("a");
         store.commit();
-        assertThat(store.only().getClaimedBy()).startsWith(HoldingStore.HOLDER_PREFIX);
+        assertThat(store.only().getClaimedBy()).startsWith(HoldingWriter.HOLDER_PREFIX);
 
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(store.only().getClaimedBy()).isNull());
         // A late ack no longer touches the record: the relay owns it.
@@ -242,7 +243,7 @@ class OptimisticEmitterTest {
     void withoutAHook_noOutcomeWritesTheRecordHeld_andAnAckDeletesIt() {
         emitter(false, SHORT_WAIT, Duration.ofMinutes(3), true).sendAndAwait("a");
 
-        assertThat(store.only().getClaimedBy()).startsWith(HoldingStore.HOLDER_PREFIX);
+        assertThat(store.only().getClaimedBy()).startsWith(HoldingWriter.HOLDER_PREFIX);
         sent.get(0).ack();
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(store.records).isEmpty());
     }
@@ -271,7 +272,7 @@ class OptimisticEmitterTest {
         assertThatThrownBy(() -> new OutboxEmitterImpl<String>("orders",
                 new InMemoryOutboxStore(Clock.systemUTC(), "relay"), new StringMapper(), null, List.of(), null, config))
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining(HoldingStore.class.getName());
+                .hasMessageContaining(HoldingWriter.class.getName());
     }
 
     @Test
@@ -301,7 +302,7 @@ class OptimisticEmitterTest {
     }
 
     /** A store whose commit hooks run when the test commits or rolls back. */
-    static class TxStore implements OutboxStore, HoldingStore {
+    static class TxStore implements OutboxStore, HoldingWriter {
 
         /** By seq, which the store assigns at insert, like the identity column. */
         final Map<Long, OutboxRecord> records = new ConcurrentHashMap<>();
@@ -358,7 +359,9 @@ class OptimisticEmitterTest {
         }
 
         @Override
-        public Uni<Void> persist(OutboxRecord record, Runnable afterCommit) {
+        public Uni<Void> write(OutboxWrite request) {
+            OutboxRecord record = request.record();
+            Runnable afterCommit = request.afterCommit();
             insert(record);
             afterCommit.run();
             return Uni.createFrom().voidItem();
@@ -431,7 +434,21 @@ class OptimisticEmitterTest {
         }
 
         @Override
-        public Uni<Boolean> holdLease(Duration lease, boolean acquire) {
+        public Uni<Boolean> acquireLease(Duration lease) {
+            return holdLease(lease, true);
+        }
+
+        @Override
+        public Uni<Boolean> renewLease(Duration lease) {
+            return holdLease(lease, false);
+        }
+
+        @Override
+        public Uni<Void> releaseLease() {
+            return holdLease(Duration.ZERO, false).replaceWithVoid();
+        }
+
+        private Uni<Boolean> holdLease(Duration lease, boolean acquire) {
             return Uni.createFrom().item(true);
         }
 
