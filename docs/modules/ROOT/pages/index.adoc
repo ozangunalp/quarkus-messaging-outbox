@@ -442,7 +442,7 @@ A few columns limit what you can send:
 
 === What is not guaranteed
 
-- *Exactly-once delivery.* A crash after the broker ack but before the record is deleted produces a duplicate. Consumers can deduplicate on the outbox ID, available as `OutboxMetadata.getId()` on the message and as the `outbox-id` header on Kafka records. For AMQP and RabbitMQ, the outbox ID is also set as the message id when the application did not set one.
+- *Exactly-once delivery.* A crash after the broker ack but before the record is deleted produces a duplicate. On Kafka, the transactional delivery removes it (see <<kafka-exactly-once>>). Otherwise consumers can deduplicate on the outbox ID, available as `OutboxMetadata.getId()` on the message and as the `outbox-id` header on Kafka records. For AMQP and RabbitMQ, the outbox ID is also set as the message id when the application did not set one.
 - *Commit order, with the polling relay.* Records are ordered by `seq`, which the database assigns when the row is inserted, not when the transaction commits. If two transactions write records for the same channel (or the same key) and the first one to insert commits last, the relay can send the second record first: it is the only one visible when the relay claims. Records written by one transaction, or by transactions that do not overlap, keep their order. If two writers can overlap and their order matters, serialize them in the application, for example with a lock on the entity both transactions update, or relay from the transaction log with Debezium (see <<debezium>>).
 - *No reordering after failover.* When the lease holder dies and another instance takes over, the stale holder's in-flight message may be sent again, producing a duplicate. Reordering is not possible once the stale holder stops.
 
@@ -455,7 +455,7 @@ A few columns limit what you can send:
 | Business transaction rolls back after `send` | The row is never visible. Nothing is sent.
 | Crash after commit, before the relay wakes | The poll timer of any instance finds the record.
 | Broker unreachable | Records are nacked or time out, then retried with backoff.
-| Crash after the broker ack, before the delete | The record is sent again with the same outbox ID.
+| Crash after the broker ack, before the delete | The record is sent again with the same outbox ID, except with the Kafka transactional delivery (see <<kafka-exactly-once>>).
 | Relay instance dies with claimed records | Claims expire after `lease-duration`. Another relay sends them.
 | Connector never acks or nacks | The record stays in flight: the relay keeps renewing its claim, and there is no ack timeout. In `strict` mode the channel waits, in `key` mode its key waits. On shutdown the relay waits up to 10 seconds for it, then stops. The claim is no longer renewed, so after `lease-duration` another relay sends the record again.
 | Database unreachable | `send` fails and the business transaction fails with it. The relay pauses and retries its queries.
@@ -468,6 +468,85 @@ A few columns limit what you can send:
 - A crash between the failed send and the fallback write loses the message.
 - A send that times out but later succeeds produces a duplicate.
 - Ordering is always `none`, since stored records arrive after later direct sends.
+
+[[kafka-exactly-once]]
+== Exactly-once into Kafka (experimental)
+
+By default the relay delivers at least once: a crash after the broker ack and before the record is deleted sends the record again. On Kafka, the transactional delivery removes that duplicate. The relay sends each batch of records in a Kafka transaction, and commits with it a note of which records the batch holds. After a crash or a takeover, the relay reads that note and settles the records Kafka already has instead of sending them again.
+
+It comes with the Kafka support of the extension, which is active when the application uses `quarkus-messaging-kafka`. Select it per channel:
+
+[source,properties]
+----
+mp.messaging.outgoing.customer-events.connector=smallrye-kafka
+mp.messaging.outgoing.customer-events.outbox.relay.delivery=kafka-transactional
+mp.messaging.outgoing.customer-events.outbox.ordering=strict
+----
+
+Consumers must read committed records only. A consumer that does not would also see the records of aborted transactions:
+
+[source,properties]
+----
+mp.messaging.incoming.customer-events-in.isolation.level=read_committed
+----
+
+Requirements:
+
+* `ordering=strict` or `ordering=key`. The channel's lease decides which instance holds its producer. Startup fails with `ordering=none` or `mode=fallback`.
+* Kafka transactions on the cluster, with a `transactional.id` unique to the application and channel (see the configuration below).
+
+=== How it works
+
+. When the relay starts, or takes the channel's lease over, it creates a producer with the channel's `transactional.id`. Its `initTransactions()` fences any other producer with that id, for example on an instance that lost the lease, and aborts the transaction that producer left open.
+. The relay reads its latest progress record from the progress topic (key = `transactional.id`, value = the seqs of the last committed batch), and deletes those records from the outbox table, or marks them as sent with `retention.mode=keep`. They reached Kafka, but their delete was lost. The read waits for the transactions open on the topic below its end, since a read that stopped at one could miss a progress committed after it began; on the channel's own topic, the default, there is none left once the producer is created. It searches backwards from the end of the topic, so its cost does not grow with the topic.
+. For each batch, the relay begins a transaction and sends the records. A record is acked as soon as the producer has it, so a batch is sent without waiting for each broker ack, also with `strict` ordering: the producer is idempotent and keeps the order within a partition.
+. The relay commits the batch together with a progress record that lists the seqs of its records, sent in the same transaction.
+. Only then does it delete the records from the table, and start the next batch.
+
+A record reaches a `read_committed` consumer once: either its transaction committed, with its progress record, or nothing of it is visible.
+
+The delivery uses its own producer, not the one of the channel's connector, because the producer has to follow the lease: it is created when the lease is won and replaced after a fencing. It is configured like the connector's: the channel's producer properties, `key.serializer` (`StringSerializer` by default) and `value.serializer`. The delivery sets `enable.idempotence=true`, `acks=all` and the `transactional.id` itself. The channel's connector still starts, and stays idle.
+
+=== Configuration
+
+These keys are set per channel, under `mp.messaging.outgoing.<channel>.`.
+
+[cols="2,2,3"]
+|===
+| Key | Default | Description
+
+| `outbox.relay.delivery` | `channel` | `kafka-transactional` selects this delivery.
+| `outbox.kafka.transactional-id` | `<quarkus.application.name>-outbox-<channel>` | The producer's `transactional.id`. Every instance of the application uses the same one, so that a new lease holder fences the old one. No other application may use it.
+| `outbox.kafka.progress.topic` | `<transactional-id>-progress` | The compacted topic where each batch writes its progress record (key = `transactional.id`). Each channel has its own by default. If it does not exist, it is created with `cleanup.policy=compact`, one partition and `segment.ms` of one hour, so that compaction can run. An existing topic must have `cleanup.policy=compact`, without `delete`: the delivery fails to open otherwise, since the progress would be deleted after the topic's retention time. The default name is checked when the channel starts, since a transactional id may hold characters a topic name may not. Channels can share one topic, but a transaction left open on it by a crashed relay then delays the others' recovery, up to the transaction timeout. Do not share it with other applications: one that can write to it can make the relay delete records it never sent.
+| `outbox.kafka.progress.max-bytes` | `4000` | The largest progress value in bytes. A batch ends when its progress would be larger: that allows from several hundred to about a thousand records, depending on how large the seqs are. It must stay under the broker's `max.message.bytes` and the producer's `max.request.size`, 1 MB by default.
+|===
+
+With Kafka ACLs, the application needs, besides writing to its topics: write access to its `transactional.id`; read, write, describe and describe-configs access to the progress topic; and create access to it if it may not exist yet. With the defaults, prefixed ACLs on `<quarkus.application.name>-outbox-` (`outbox-` without an application name) cover them: one for transactional ids, one for topics.
+
+When upgrading from a version that stored the progress as consumer group offsets: that progress is not read any more. A relay that crashed between a commit and its delete just before the upgrade sends that batch again, once.
+
+=== Failures
+
+[cols="1,2"]
+|===
+| Failure | Outcome
+
+| Crash after the commit, before the delete | The next lease holder reads the progress and deletes the records. They are not sent again.
+| Crash before the commit | The next `initTransactions()` aborts the transaction. The records are still in the table and are sent again, once.
+| Another instance takes the lease over | Its producer fences this one, whose sends and commit fail. The fenced relay gives its records back and starts again, as a standby if the other instance holds the lease.
+| Commit fails, for example on a timeout | The outcome is unknown. After a backoff the relay creates a new producer and reads the progress, which tells whether the commit went through: the records it lists are settled, the others are sent again.
+| Kafka rejects a record, for example over `max.request.size` | The batch is aborted. The record counts an attempt and is retried, then parked after `max-attempts`. The other records of the batch are sent again.
+| The progress cannot be read | Nothing is sent. The channel is reported down and the relay starts again after a backoff.
+| A transaction stays open on a shared progress topic | Another channel's relay crashed between sending its progress and committing. The read waits; past 30 seconds without headway, the relay starts again after a backoff. The transaction ends when that channel's next producer fences it, or at its transaction timeout, 60 seconds by default. On the channel's own topic this cannot happen.
+|===
+
+=== Limits
+
+* Experimental. The configuration and the format of the progress may change.
+* Kafka only. Other connectors deliver at least once.
+* One transaction at a time per channel, and one commit per batch. A larger `batch-size` spreads the cost of the commit over more records.
+* Tested with the polling record source in JVM mode. It has not been tested in native mode or with the Debezium record source.
+* A consumer reading with `read_uncommitted`, the Kafka default, can see records of aborted transactions, and so duplicates.
 
 [[debezium]]
 == Relaying from the transaction log with Debezium
@@ -633,7 +712,7 @@ The table compares this extension's default polling relay with Debezium. The <<d
 | Offsets. Errors go through Connect's error handling and dead-letter queue, not per-record retries.
 
 | *Exactly-once*
-| No. At-least-once, and consumers deduplicate on the outbox ID.
+| On Kafka, with the transactional delivery (experimental). Otherwise at-least-once, and consumers deduplicate on the outbox ID.
 | Possible on Kafka with Kafka Connect exactly-once source support.
 
 | *Several application instances*
@@ -662,7 +741,7 @@ Most Quarkus applications that need an outbox look like this.
 
 - Strict commit order across concurrent writers matters.
 - Throughput is high enough that polling and per-record updates load the database.
-- The team needs exactly-once on Kafka.
+- The team needs exactly-once on Kafka and prefers Kafka Connect's exactly-once support to this extension's experimental one.
 - The organization already runs CDC.
 
 The two are not exclusive: relay with the <<debezium,Debezium record source>>, or set `outbox.relay.enabled=false` and use Debezium on Kafka Connect (see <<external-cdc>>).
@@ -682,6 +761,7 @@ All keys sit under `mp.messaging.outgoing.<channel>.outbox.`.
 | `relay.enabled` | `true` | Set to `false` when another process drains the table (e.g., Debezium CDC).
 | `remove-after-insert` | `false` | Delete the record in the transaction that writes it, so the table stays empty. Only with `relay.enabled=false` and a relay that reads the transaction log, such as Debezium on Kafka Connect: nothing else can see the record. Startup fails if the relay is enabled.
 | `relay.source` | `polling` | The record source for the relay. `polling` claims from the outbox table, `debezium` reads the transaction log (see <<debezium>>). Other values name an `OutboxRecordSource.Factory` bean.
+| `relay.delivery` | `channel` | How the relay hands records to the broker. `channel` sends through the channel's connector, `kafka-transactional` sends in Kafka transactions (see <<kafka-exactly-once>>). Other values name an `OutboxDelivery.Factory` bean.
 | `ordering` | `strict` | `strict`, `key`, or `none`.
 | `max-in-flight` | `1024` | Upper bound on unacknowledged records for `key` and `none` modes.
 | `poll-interval` | `5s` | Recovery poll period.

@@ -3,6 +3,7 @@ package io.quarkiverse.messaging.outbox.hibernate.orm;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
 
@@ -218,6 +219,38 @@ public class HibernateOrmOutboxStore implements OutboxStore {
     }
 
     @Override
+    public Uni<Void> delivered(Collection<Long> seqs, boolean keep) {
+        if (seqs.isEmpty()) {
+            return Uni.createFrom().voidItem();
+        }
+        return Uni.createFrom().<Void> item(() -> {
+            try (StatelessSession session = sessionFactory.openStatelessSession()) {
+                Transaction tx = session.beginTransaction();
+                try {
+                    checkLeaseOwnership(session);
+                    if (keep) {
+                        session.createMutationQuery(
+                                "update OutboxRecordEntity set status = :status, claimedBy = null, claimedUntil = null"
+                                        + " where seq in :seqs")
+                                .setParameter("status", OutboxRecord.STATUS_SENT)
+                                .setParameter("seqs", seqs)
+                                .execute();
+                    } else {
+                        session.createMutationQuery("delete from OutboxRecordEntity where seq in :seqs")
+                                .setParameter("seqs", seqs)
+                                .execute();
+                    }
+                    tx.commit();
+                    return null;
+                } catch (Exception e) {
+                    tx.rollback();
+                    throw e;
+                }
+            }
+        }).runSubscriptionOn(Infrastructure.getDefaultWorkerPool());
+    }
+
+    @Override
     public Uni<Void> retry(OutboxRecord record, Instant nextAttempt, Throwable failure) {
         return Uni.createFrom().<Void> item(() -> {
             try (StatelessSession session = sessionFactory.openStatelessSession()) {
@@ -274,6 +307,11 @@ public class HibernateOrmOutboxStore implements OutboxStore {
                     checkLeaseOwnership(session);
                     for (OutboxRecord record : records) {
                         OutboxRecordEntity entity = findRecord(session, record.getId());
+                        if (entity == null) {
+                            // Already delivered and deleted: there is no claim left to release. Failing here would
+                            // roll back the release of the other records, which would wait for their claims to expire.
+                            continue;
+                        }
                         entity.setClaimedBy(null);
                         entity.setClaimedUntil(null);
                         session.update(entity);

@@ -3,6 +3,7 @@ package io.quarkiverse.messaging.outbox.hibernate.reactive;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Executor;
@@ -213,6 +214,27 @@ public class HibernateReactiveOutboxStore implements OutboxStore {
                         return session.update(e);
                     }
                     return session.delete(e);
+                })));
+    }
+
+    @Override
+    public Uni<Void> delivered(Collection<Long> seqs, boolean keep) {
+        if (seqs.isEmpty()) {
+            return Uni.createFrom().voidItem();
+        }
+        return onCtx(() -> sf.withStatelessTransaction(session -> checkLease(session)
+                .chain(() -> {
+                    if (keep) {
+                        return session.createMutationQuery(
+                                "update OutboxRecordEntity set status = :status, claimedBy = null, claimedUntil = null"
+                                        + " where seq in :seqs")
+                                .setParameter("status", OutboxRecord.STATUS_SENT)
+                                .setParameter("seqs", seqs)
+                                .executeUpdate().replaceWithVoid();
+                    }
+                    return session.createMutationQuery("delete from OutboxRecordEntity where seq in :seqs")
+                            .setParameter("seqs", seqs)
+                            .executeUpdate().replaceWithVoid();
                 })));
     }
 

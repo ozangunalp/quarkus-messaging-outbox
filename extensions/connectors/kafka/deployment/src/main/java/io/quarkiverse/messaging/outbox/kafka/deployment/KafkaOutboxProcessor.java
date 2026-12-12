@@ -4,6 +4,7 @@ import java.util.List;
 
 import io.quarkiverse.messaging.outbox.deployment.OutboxChannelPayloadBuildItem;
 import io.quarkiverse.messaging.outbox.kafka.KafkaOutboxMetadataConverter;
+import io.quarkiverse.messaging.outbox.kafka.KafkaTransactionalDelivery;
 import io.quarkus.arc.deployment.AdditionalBeanBuildItem;
 import io.quarkus.deployment.annotations.BuildProducer;
 import io.quarkus.deployment.annotations.BuildStep;
@@ -21,6 +22,7 @@ class KafkaOutboxProcessor {
     AdditionalBeanBuildItem registerBeans() {
         return AdditionalBeanBuildItem.builder()
                 .addBeanClass(KafkaOutboxMetadataConverter.class)
+                .addBeanClass(KafkaTransactionalDelivery.Factory.class)
                 .setUnremovable()
                 .build();
     }

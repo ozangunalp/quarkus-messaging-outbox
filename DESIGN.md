@@ -5,7 +5,7 @@ The user documentation in `docs` describes how to use the extension.
 
 ## Scope
 
-- **Guarantee: atomic writes, at-least-once delivery.** No message for a rolled-back transaction, no lost message for a committed one. Duplicates are possible after a crash between the broker ack and delete, and they carry the same outbox id. Exactly-once is future work (see below).
+- **Guarantee: atomic writes, at-least-once delivery.** No message for a rolled-back transaction, no lost message for a committed one. Duplicates are possible after a crash between the broker ack and delete, and they carry the same outbox id. On Kafka, the transactional delivery makes delivery exactly-once for `read_committed` consumers (see below).
 - **Quarkus 4 and SmallRye Reactive Messaging 5 only.** The extension relies on the three-argument `EmitterFactory.createEmitter(configuration, bufferSize, channelConfig)`, new in 5.0, to read `outbox.*` keys from the channel configuration. It needs no change in Quarkus or SmallRye.
 - **Quarkiverse, not Quarkus core.** Moving later mostly changes coordinates and packages.
 
@@ -49,6 +49,67 @@ The SPI, the stores, the mapper, the connectors and the record sources are separ
 - **The emitter assigns the outbox id**, right after the mapper builds the record and before anything reads it: the direct send in fallback mode, the converters, the store. The application can choose it with `OutboxMetadata.withId`. Mappers used to generate it, which the SPI never said, so a custom mapper that did not left fallback sends without an id and let the store generate a different one.
 - **Artemis duplicate detection.** The AMQP converter always sets `_AMQ_DUPL_ID` to the outbox id, unless the application set it. The property is harmless on non-Artemis brokers and gives Artemis users dedup for free.
 
+## Architecture
+
+The outbox has three layers: **write**, **relay**, and **delivery**.
+
+Application
+    │
+    ▼
+OutboxEmitter ──persist──▶ OutboxStore (Hibernate ORM / Reactive)
+    │                           │
+    │ afterCommit signal        │ claim / delivered / retry / park
+    ▼                           ▼
+OutboxRelay ◄──records── OutboxRecordSource (Polling / Debezium)
+    │
+    ▼
+Dispatcher ──ordering──▶ KeyGroup(s)
+    │                      │
+    │◄────ack/nack─────────┘
+    ▼
+OutboxDelivery ──────────▶ Broker
+
+**Write side.** OutboxEmitter serializes the message via OutboxRecordMapper, assigns the outbox ID, extracts connector metadata via OutboxMetadataConverters, and persists the record through OutboxStore in the caller's transaction. After commit, it signals the relay.
+
+**Relay.** OutboxRelay owns a Vert.x context and orchestrates two SPIs:
+
+- An OutboxRecordSource that supplies committed records (the default polls the outbox table with SELECT ... FOR UPDATE SKIP LOCKED; the Debezium source reads the transaction log).
+- A Dispatcher that orders records through KeyGroups (strict: one group for the channel, key: one per key, none: no groups), maps them to messages, and sends them through the delivery.
+
+**Delivery (this branch).** OutboxDelivery is the new SPI that decouples how records reach the broker from the dispatcher's ordering and retry logic.
+
+**Before this branch**
+
+The dispatcher called MultiEmitter.emit(message) directly — the channel's connector did the actual send. This worked but couldn't support transactional sends, because the connector owns the producer and each message is an independent send.
+
+**What the branch adds**
+
+1. **Delivery SPI (OutboxDelivery + OutboxDeliveryContext).** The dispatcher now calls delivery.send(record, message) instead of emitter.emit(). The default ChannelDelivery does exactly what happened before. A custom delivery, selected by outbox.relay.delivery=<identifier>, can bypass the connector entirely.
+
+The delivery has a lifecycle — open() before the first send (returns seqs the destination already has, so the dispatcher skips them), close() on shutdown or lost access — and an optional batch mode: batched(), hasRoomFor(), commit(), abort().
+
+2. **Batch mode in the Dispatcher.** When the delivery is batched, acks are tentative: the record moves into an open batch and its group advances via KeyGroup.headSent(). The batch commits atomically when nothing is in flight. A nack or failed commit aborts via delivery.abort() and rewinds all batch records into their groups via KeyGroup.rewind(). Only the nacked record counts an attempt. A failed commit whose outcome is unknown reopens the delivery to learn what went through.
+
+3. **KafkaTransactionalDelivery (@Identifier("kafka-transactional")).** It builds its own KafkaProducer with transactional.id, sends records inside a Kafka transaction, and commits the batch together with a progress record on a compacted topic (key = transactional id, value = the delivered seqs: a version byte, the first seq as a long, then the gaps as varints). On open(), it reads the latest progress record to build the skip set. On abort(), it recreates the producer to start clean. The SequentialExecutor ensures lifecycle ops (open/commit/abort/close) run one at a time on a worker thread, while sends run on the relay context.
+
+4. **Outbox ID assignment + Artemis dedup.** The emitter now assigns the outbox ID (instead of the mapper), and OutboxMetadata.withId() lets applications choose it. The AMQP converter always sets _AMQ_DUPL_ID for Artemis duplicate detection, unless the application set it.
+
+Where each piece lives
+
+┌────────────────┬─────────────────────────────┬──────────────────────────────────────────────────────────────────────────┐
+│     Layer      │           Module            │                               Key classes                                │
+├────────────────┼─────────────────────────────┼──────────────────────────────────────────────────────────────────────────┤
+│ SPI            │ core/runtime-spi            │ OutboxDelivery, OutboxDeliveryContext, OutboxStore, OutboxRecordSource   │
+├────────────────┼─────────────────────────────┼──────────────────────────────────────────────────────────────────────────┤
+│ Core runtime   │ core/runtime                │ Dispatcher, KeyGroup, OutboxRelay, ChannelDelivery, OutboxEmitterFactory │
+├────────────────┼─────────────────────────────┼──────────────────────────────────────────────────────────────────────────┤
+│ Kafka delivery │ extensions/connectors/kafka │ KafkaTransactionalDelivery, SequentialExecutor                           │
+├────────────────┼─────────────────────────────┼──────────────────────────────────────────────────────────────────────────┤
+│ AMQP dedup     │ extensions/connectors/amqp  │ AmqpOutboxMetadataConverter                                              │
+├────────────────┼─────────────────────────────┼──────────────────────────────────────────────────────────────────────────┤
+│ Stores         │ extensions/stores/*         │ HibernateOrmOutboxStore, HibernateReactiveOutboxStore (bulk delivered)   │
+└────────────────┴─────────────────────────────┴──────────────────────────────────────────────────────────────────────────┘
+
 ## Write side
 
 - **The record is written through the caller's session, in the caller's transaction.**
@@ -83,6 +144,14 @@ The SPI, the stores, the mapper, the connectors and the record sources are separ
 - **A takeover clears the previous holder's claims.** `holdLease(lease, acquire)` does this in the acquiring transaction. Otherwise the records behind the claimed ones would be sent first.
 - **Claims are leases too.** A live relay renews its claims. Claims of a dead instance expire after `lease-duration`.
 
+## Delivery SPI (experimental)
+
+- **`OutboxDelivery` decouples how records reach their destination.** The default `ChannelDelivery` forwards to the channel's connector through its `MultiEmitter`, exactly as the dispatcher did before. A custom delivery, selected by `outbox.relay.delivery` and `@Identifier`, can send directly to a broker.
+- **An open gate.** After a start or restart, the dispatcher calls `delivery.open()` before the first send. Records accepted meanwhile are held. `open()` returns the seqs the destination already has; those records are settled through the source instead of sent.
+- **Lifecycle on the relay.** The relay closes the delivery on lost access, shutdown, and source failure. After a close, the dispatcher's gate resets; the next `accept()` triggers a new `open()`.
+- **Batch mode.** When `delivery.batched()` returns `true`, acks are tentative: the record moves into an open batch and its group advances to the next record. The batch commits atomically when nothing is in flight. A nack or a failed commit aborts the batch and rewinds all its records into their groups in seq order; only the nacked record counts an attempt. A failed commit retries the whole batch after backoff.
+- **Recovery.** After `open()`, if the skip set is non-empty, `store.delivered(seqs)` deletes those records before the first commit. This prevents duplicates when the previous producer committed to the broker but died before deleting from the outbox.
+
 ## Debezium record source (experimental)
 
 - **Built on the Debezium embedded engine, as an `OutboxRecordSource`.** It sends through the same dispatcher and connector as polling, so ordering, retries and channel configuration behave the same.
@@ -98,6 +167,24 @@ The SPI, the stores, the mapper, the connectors and the record sources are separ
 - **`relay.enabled=false` leaves the table to another process,** for example Debezium on Kafka Connect.
 - **No Reactive Messaging connector runs on this path.** Channel configuration and the per-message metadata in `headers` don't apply. With the outbox event router, `route.by.field=channel` gives topics named after channels.
 
+## Exactly-once into Kafka (experimental)
+
+- **`KafkaTransactionalDelivery`, `@Identifier("kafka-transactional")`.** Selected by `outbox.relay.delivery=kafka-transactional`. Requires `ordering=strict` or `ordering=key`; `mode=fallback` is rejected at startup.
+- **One `transactional.id` per channel**, defaulting to `${quarkus.application.name}-outbox-<channel>`. The producer epoch fences a stale holder, like the channel lease does for the polling source.
+- **The lease decides, fencing enforces.** The lease says which instance should relay the channel; fencing stops an instance that lost the lease but still runs from committing. This holds only because `open()` fences before it reads: `initTransactions()` completes, aborting a stale holder's open transaction, before the progress is read. Reading first would let the stale holder commit between the read and the fencing, and its records would be missing from the skip set.
+- **Progress on a compacted topic.** Each committed batch sends a progress record (key = `transactional.id`, value = delivered seqs encoded as version byte, first seq as a long, then gaps as varints) to a compacted topic (default: `<transactional.id>-progress`), in the same transaction. The batch size is bounded by `outbox.kafka.progress.max-bytes` (default 4000). It replaced consumer group offsets (`sendOffsetsToTransaction`), whose `ConsumerGroupMetadata` constructor is deprecated, whose metadata was limited to 4,096 bytes, and whose offsets expired with the group after `offsets.retention.minutes`.
+- **One progress topic per channel.** The read waits for the transactions open on the topic (below), so on a shared topic a relay that crashed mid-commit stalls the others' recovery, up to its transaction timeout. On the channel's own topic the only producer is the channel's, whose open transaction `initTransactions()` has just aborted, and the latest record is the last one. A wrong progress also makes the relay delete records it never sent, so only the channel should write it: the per-channel topic keeps the isolation the per-channel consumer group had. Channels can still share a topic by setting it.
+- **On `open()`**, the delivery creates a producer, whose `initTransactions()` fences any other holder of the `transactional.id` and aborts its open transaction. It then reads the latest progress record for the key and returns the decoded seqs as the skip set. The dispatcher deletes those seqs from the outbox before committing a new batch. If the progress cannot be read, `open()` fails and the relay retries: an empty set would send the last batch again, and a stale one too.
+- **The read ends at the high watermark, sampled once after the fencing, and waits for what is open below it.** A `read_committed` read stops at the last stable offset, which an open transaction on the partition holds back, another channel's on a shared topic. Stopping there would hide a progress committed after that transaction began, and send the last batch again. So the read goes on until its position reaches the sampled high watermark E: it waits for the transactions open below E to end, and a transaction begun after the sample starts at or above E and cannot hold it back. Comparing the last stable offset with the high watermark first was stronger than needed, and on a busy shared topic two samples might never agree. On the channel's own topic nothing is open: `initTransactions()` has just aborted the channel's transaction.
+- **The read searches backwards.** Compaction never cleans the segment being written, so a read from the beginning would scan every progress record of the last segment, for every channel. The delivery reads windows of 64 offsets below E, four times larger each time, and stops at the first window that holds its key. It reads each window until its end, and fails after 30 seconds without headway, or when a seek falls below the log start (`auto.offset.reset=none`): a partial read would give a stale skip set. A missing topic is created compacted, with one partition and `segment.ms` of one hour; an existing one must be `compact` only, since `compact,delete` deletes an idle channel's progress after the retention time.
+- **A failed commit has an unknown outcome**, since a commit that timed out may have gone through. The batch is not resent blindly: the dispatcher opens the delivery again after a backoff, and the progress tells which records Kafka has.
+- **Records are acked once the producer has them**, so a batch is sent without waiting for each record, also under strict ordering: the idempotent producer keeps the order per partition. A send that fails is reported by `commit()` as a `SendFailedException`, and the dispatcher counts an attempt for that record, or parks it, and aborts the batch.
+- **The channel's serializers and producer properties apply**, as with the SmallRye Kafka sink: `key.serializer` (`StringSerializer` by default) and `value.serializer`, configured with the channel's attributes.
+- **The producer's lifecycle runs on one sequential executor**: open, commit, abort and close never overlap, so a close after a lost lease cannot close the producer of the next open.
+- **Consumers need `isolation.level=read_committed`** to see only committed records.
+- **The channel's own sink stays idle.** The delivery bypasses the SmallRye Kafka connector and writes directly with its own `KafkaProducer`, because the producer must follow the lease: it is created after the lease is won and replaced after a fencing.
+- **`transaction.timeout.ms` should be less than `lease-duration`** so a timed-out transaction does not hold the lease.
+
 ## Known limits
 
 - **`seq` is assigned at insert, not at commit.** With the polling source, two overlapping transactions can be delivered out of commit order. The Debezium source has the same limit, but only for records already pending when it starts.
@@ -107,11 +194,6 @@ The SPI, the stores, the mapper, the connectors and the record sources are separ
 
 ## Future work
 
-- **Exactly-once into Kafka.**
-  - The relay sends a batch and a progress record in one Kafka transaction, with one `transactional.id` per channel. The producer epoch then fences a stale holder, like the lease does.
-  - For polling, the progress record lists the delivered but not yet deleted ids, because a `seq` watermark could skip a record that commits late.
-  - For the Debezium source, it holds the engine offset, which is in commit order.
-  - Consumers read with `read_committed`.
 - **Commit-order sequencing.** These options are opt-in, because each one costs throughput or ties the extension to PostgreSQL:
   - a commit-time advisory lock on PostgreSQL (a deferred trigger);
   - a per-channel counter row, on any database;

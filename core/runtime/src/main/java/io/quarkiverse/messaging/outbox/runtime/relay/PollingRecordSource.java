@@ -260,6 +260,16 @@ public final class PollingRecordSource implements OutboxRecordSource {
     }
 
     @Override
+    public Uni<Void> delivered(List<OutboxRecord> records) {
+        if (records.isEmpty()) {
+            return Uni.createFrom().voidItem();
+        }
+        return recorded(() -> store.delivered(
+                records.stream().map(OutboxRecord::getSeq).toList(),
+                config.isKeepRetention()));
+    }
+
+    @Override
     public Uni<Void> failed(OutboxRecord record, Instant nextAttempt, Throwable failure) {
         return recorded(() -> store.retry(record, nextAttempt, failure));
     }

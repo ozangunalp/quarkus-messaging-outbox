@@ -19,5 +19,6 @@
         <module>reactive</module>
         <module>rabbitmq</module>
         <module>debezium-cdc</module>
+        <module>kafka-exactly-once</module>
     </modules>
 </project>

@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.time.InstantSource;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 
 import io.quarkiverse.messaging.outbox.spi.OutboxRecord;
@@ -44,6 +45,8 @@ public final class KeyGroup {
     private final ArrayDeque<OutboxRecord> records = new ArrayDeque<>();
     /** The head record has been emitted or is waiting for its retry. */
     private boolean busy;
+    /** Changes when the group stops waiting: a retry timer only emits if the value is the one it was set with. */
+    private long waitToken;
 
     public KeyGroup(String name, InstantSource clock, RetryScheduler scheduler, GroupListener listener) {
         this.name = name;
@@ -90,6 +93,47 @@ public final class KeyGroup {
         emitHead();
     }
 
+    /**
+     * The head record was sent but not settled: advance to the next one without settling.
+     * Used in batch mode, where the ack is tentative until the batch commits.
+     */
+    public void headSent() {
+        records.poll();
+        busy = false;
+        start();
+    }
+
+    /**
+     * Puts records back at the front of the queue in seq order. Used in batch mode after an abort:
+     * the tentatively-acked records go back to the front so they are sent again.
+     */
+    public void rewind(List<OutboxRecord> rewound) {
+        ArrayDeque<OutboxRecord> merged = new ArrayDeque<>(rewound.size() + records.size());
+        List<OutboxRecord> sorted = new ArrayList<>(rewound);
+        sorted.sort(Comparator.comparingLong(OutboxRecord::getSeq));
+        merged.addAll(sorted);
+        merged.addAll(records);
+        records.clear();
+        records.addAll(merged);
+        busy = false;
+        waitToken++;
+    }
+
+    /** Removes the head if it is this record, without sending the next one. Used when a batched record is parked. */
+    public void removeHead(OutboxRecord record) {
+        if (records.peek() == record) {
+            records.poll();
+        }
+        busy = false;
+        waitToken++;
+    }
+
+    /** The head was not sent (e.g. the batch is full). The group is no longer busy. */
+    public void pause() {
+        busy = false;
+        waitToken++;
+    }
+
     /** Removes and returns every record behind the head. */
     public List<OutboxRecord> removeTail() {
         if (records.size() <= 1) {
@@ -110,7 +154,12 @@ public final class KeyGroup {
         }
         Instant nextAttempt = head.getNextAttemptAt();
         if (nextAttempt != null && nextAttempt.isAfter(clock.instant())) {
-            scheduler.runAt(nextAttempt, this::emitHead);
+            long token = ++waitToken;
+            scheduler.runAt(nextAttempt, () -> {
+                if (token == waitToken) {
+                    emitHead();
+                }
+            });
             return;
         }
         listener.emit(this, head);
