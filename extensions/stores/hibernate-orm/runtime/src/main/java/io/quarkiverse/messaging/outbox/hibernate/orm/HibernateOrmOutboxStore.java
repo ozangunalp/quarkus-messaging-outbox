@@ -34,6 +34,8 @@ import io.quarkiverse.messaging.outbox.spi.OutboxStoreContext;
 import io.quarkiverse.messaging.outbox.spi.OutboxWrite;
 import io.quarkiverse.messaging.outbox.store.persistence.OutboxLeaseEntity;
 import io.quarkiverse.messaging.outbox.store.persistence.OutboxRecordEntity;
+import io.quarkiverse.messaging.outbox.store.sql.KeyLock;
+import io.quarkiverse.messaging.outbox.store.sql.LockKeys;
 import io.quarkus.runtime.BlockingOperationControl;
 import io.smallrye.mutiny.Uni;
 import io.smallrye.mutiny.infrastructure.Infrastructure;
@@ -49,6 +51,8 @@ public class HibernateOrmOutboxStore implements OutboxStore, HoldingWriter {
     private final Clock clock;
     private final boolean requireTransaction;
     private final boolean removeAfterInsert;
+    private final KeyLock keyLock;
+    private final String ordering;
 
     public HibernateOrmOutboxStore(SessionFactory sessionFactory,
             TransactionSynchronizationRegistry txRegistry,
@@ -82,6 +86,24 @@ public class HibernateOrmOutboxStore implements OutboxStore, HoldingWriter {
             Clock clock,
             boolean requireTransaction,
             boolean removeAfterInsert) {
+        this(sessionFactory, txRegistry, transactionManager, context, clock, requireTransaction, removeAfterInsert, null,
+                null);
+    }
+
+    /**
+     * @param keyLock the lock of locked writes ({@code outbox.locked-write}), taken before each insert of a record
+     *        with a scope; {@code null} when the channel doesn't lock
+     * @param ordering the channel's {@code outbox.ordering}, which gives the scope of a record
+     */
+    public HibernateOrmOutboxStore(SessionFactory sessionFactory,
+            TransactionSynchronizationRegistry txRegistry,
+            TransactionManager transactionManager,
+            OutboxStoreContext context,
+            Clock clock,
+            boolean requireTransaction,
+            boolean removeAfterInsert,
+            KeyLock keyLock,
+            String ordering) {
         this.sessionFactory = sessionFactory;
         this.txRegistry = txRegistry;
         this.transactionManager = transactionManager;
@@ -89,14 +111,16 @@ public class HibernateOrmOutboxStore implements OutboxStore, HoldingWriter {
         this.clock = clock;
         this.requireTransaction = requireTransaction;
         this.removeAfterInsert = removeAfterInsert;
+        this.keyLock = keyLock;
+        this.ordering = ordering;
     }
 
     @Override
     public Set<Feature> features() {
         // The rollback handler of optimistic mode runs from the commit hook, which needs the transaction manager.
         return transactionManager != null
-                ? EnumSet.of(Feature.COMMIT_HOOK, Feature.REMOVE_AFTER_INSERT)
-                : EnumSet.of(Feature.REMOVE_AFTER_INSERT);
+                ? EnumSet.of(Feature.COMMIT_HOOK, Feature.REMOVE_AFTER_INSERT, Feature.LOCKED_WRITE)
+                : EnumSet.of(Feature.REMOVE_AFTER_INSERT, Feature.LOCKED_WRITE);
     }
 
     @Override
@@ -146,6 +170,7 @@ public class HibernateOrmOutboxStore implements OutboxStore, HoldingWriter {
     private void writeInCallerTransaction(OutboxRecord record) {
         OutboxRecordEntity entity = toEntity(record);
         Session session = sessionFactory.getCurrentSession();
+        lock(session, record);
         session.persist(entity);
 
         record.setSeq(entity.getSeq());
@@ -153,6 +178,22 @@ public class HibernateOrmOutboxStore implements OutboxStore, HoldingWriter {
             // The identity key makes persist() run the INSERT now; the DELETE follows at flush. Both reach the
             // transaction log. Were the insert only queued, Hibernate could cancel the pair and write nothing.
             session.remove(entity);
+        }
+    }
+
+    /**
+     * Takes the lock of locked writes on the record's scope, on the session's connection, in the transaction of the
+     * insert that follows: the identity key makes Hibernate run that insert at once, so a writer of the same scope
+     * inserts, and draws its {@code seq}, after this transaction commits. No flush runs.
+     */
+    private void lock(org.hibernate.SharedSessionContract session, OutboxRecord record) {
+        if (keyLock == null) {
+            return;
+        }
+        String scope = LockKeys.scope(ordering, record.getMsgKey());
+        if (scope != null) {
+            long hash = LockKeys.hash(context.getChannel(), scope);
+            session.doWork(connection -> keyLock.lock(connection, hash));
         }
     }
 
@@ -241,6 +282,7 @@ public class HibernateOrmOutboxStore implements OutboxStore, HoldingWriter {
         try (StatelessSession session = sessionFactory.openStatelessSession()) {
             Transaction tx = session.beginTransaction();
             try {
+                lock(session, record);
                 session.insert(entity);
                 if (removeAfterInsert) {
                     session.delete(entity);

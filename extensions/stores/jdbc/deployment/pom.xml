@@ -43,6 +43,19 @@
             <artifactId>quarkus-jdbc-postgresql-deployment</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- Installed by the store with the JDBC driver; listed so that the reactor builds them first -->
+        <dependency>
+            <groupId>io.quarkiverse.messaging.outbox</groupId>
+            <artifactId>quarkus-messaging-outbox-store-postgresql-deployment</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.quarkiverse.messaging.outbox</groupId>
+            <artifactId>quarkus-messaging-outbox-store-mysql-deployment</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>io.quarkiverse.messaging.outbox</groupId>
             <artifactId>quarkus-messaging-outbox-jackson-deployment</artifactId>

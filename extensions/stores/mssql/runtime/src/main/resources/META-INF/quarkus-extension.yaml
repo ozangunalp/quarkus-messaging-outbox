@@ -1,0 +1,12 @@
+name: Quarkus Messaging Outbox - Store SQL Server
+description: "SQL Server support for the SQL stores of Quarkus Messaging Outbox: the application lock of locked writes"
+metadata:
+  keywords:
+    - messaging
+    - messaging-outbox
+    - mssql
+    - outbox
+  categories:
+    - "messaging"
+  status: "experimental"
+  unlisted: true

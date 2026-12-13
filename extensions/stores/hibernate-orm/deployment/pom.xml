@@ -64,6 +64,13 @@
             <artifactId>quarkus-jdbc-postgresql</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- Installed by the store with the JDBC driver; listed so that the reactor builds it first -->
+        <dependency>
+            <groupId>io.quarkiverse.messaging.outbox</groupId>
+            <artifactId>quarkus-messaging-outbox-store-postgresql-deployment</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
         <!-- OutboxSchemaValidationTest applies the documented DDL with Flyway -->
         <dependency>
             <groupId>io.quarkus</groupId>

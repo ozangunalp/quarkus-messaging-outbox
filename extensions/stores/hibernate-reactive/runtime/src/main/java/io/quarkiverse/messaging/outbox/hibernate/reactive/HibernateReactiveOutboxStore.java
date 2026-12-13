@@ -11,6 +11,8 @@ import java.util.UUID;
 import java.util.concurrent.Executor;
 import java.util.function.Supplier;
 
+import jakarta.persistence.QueryFlushMode;
+
 import org.hibernate.LockMode;
 import org.hibernate.reactive.mutiny.Mutiny;
 
@@ -24,6 +26,9 @@ import io.quarkiverse.messaging.outbox.spi.OutboxStoreContext;
 import io.quarkiverse.messaging.outbox.spi.OutboxWrite;
 import io.quarkiverse.messaging.outbox.store.persistence.OutboxLeaseEntity;
 import io.quarkiverse.messaging.outbox.store.persistence.OutboxRecordEntity;
+import io.quarkiverse.messaging.outbox.store.sql.KeyLock;
+import io.quarkiverse.messaging.outbox.store.sql.LockKeys;
+import io.quarkiverse.messaging.outbox.store.sql.LockStatement;
 import io.quarkus.reactive.transaction.runtime.TransactionalInterceptorBase;
 import io.quarkus.vertx.core.runtime.context.VertxContextSafetyToggle;
 import io.smallrye.common.vertx.ContextLocals;
@@ -42,6 +47,8 @@ public class HibernateReactiveOutboxStore implements OutboxStore, HoldingWriter 
     private final Clock clock;
     private final Vertx vertx;
     private final Executor delayExecutor;
+    private final KeyLock keyLock;
+    private final String ordering;
 
     public HibernateReactiveOutboxStore(Mutiny.SessionFactory sf, OutboxStoreContext context,
             Clock clock, Duration signalDelay, Vertx vertx) {
@@ -66,7 +73,21 @@ public class HibernateReactiveOutboxStore implements OutboxStore, HoldingWriter 
     public HibernateReactiveOutboxStore(Mutiny.SessionFactory sf, Supplier<Mutiny.Session> transactionalSession,
             OutboxStoreContext context, Clock clock, Duration signalDelay, Vertx vertx, boolean requireTransaction,
             boolean removeAfterInsert) {
+        this(sf, transactionalSession, context, clock, signalDelay, vertx, requireTransaction, removeAfterInsert, null,
+                null);
+    }
+
+    /**
+     * @param keyLock the lock of locked writes ({@code outbox.locked-write}), taken before each insert of a record
+     *        with a scope; {@code null} when the channel doesn't lock
+     * @param ordering the channel's {@code outbox.ordering}, which gives the scope of a record
+     */
+    public HibernateReactiveOutboxStore(Mutiny.SessionFactory sf, Supplier<Mutiny.Session> transactionalSession,
+            OutboxStoreContext context, Clock clock, Duration signalDelay, Vertx vertx, boolean requireTransaction,
+            boolean removeAfterInsert, KeyLock keyLock, String ordering) {
         this.sf = sf;
+        this.keyLock = keyLock;
+        this.ordering = ordering;
         this.transactionalSession = transactionalSession;
         this.requireTransaction = requireTransaction;
         this.removeAfterInsert = removeAfterInsert;
@@ -116,7 +137,7 @@ public class HibernateReactiveOutboxStore implements OutboxStore, HoldingWriter 
     /** No commit hook: a Hibernate Reactive transaction offers no completion callback to the store. */
     @Override
     public Set<Feature> features() {
-        return EnumSet.of(Feature.REMOVE_AFTER_INSERT);
+        return EnumSet.of(Feature.REMOVE_AFTER_INSERT, Feature.LOCKED_WRITE);
     }
 
     @Override
@@ -156,8 +177,43 @@ public class HibernateReactiveOutboxStore implements OutboxStore, HoldingWriter 
      * transaction log. Were the insert only queued, Hibernate could cancel the pair and write nothing.
      */
     private Uni<Void> insert(Mutiny.Session session, OutboxRecordEntity entity) {
-        Uni<Void> persisted = session.persist(entity);
+        Uni<Void> persisted = lock(session, entity).chain(() -> session.persist(entity));
         return removeAfterInsert ? persisted.chain(() -> session.remove(entity)) : persisted;
+    }
+
+    /**
+     * Takes the lock of locked writes on the record's scope, as a native query on the session's connection, in the
+     * transaction of the insert that follows: the identity key makes {@code persist()} run that insert at once, so a
+     * writer of the same scope inserts, and draws its {@code seq}, after this transaction commits. The query doesn't
+     * flush the session.
+     */
+    private Uni<Void> lock(Mutiny.Session session, OutboxRecordEntity entity) {
+        if (keyLock == null) {
+            return Uni.createFrom().voidItem();
+        }
+        String scope = LockKeys.scope(ordering, entity.getMsgKey());
+        if (scope == null) {
+            return Uni.createFrom().voidItem();
+        }
+        long hash = LockKeys.hash(context.getChannel(), scope);
+        LockStatement statement = keyLock.lock(hash);
+        if (statement.call()) {
+            return nativeQuery(session, statement).executeUpdate().replaceWithVoid();
+        }
+        return nativeQuery(session, statement).getResultList()
+                .chain(rows -> rows.isEmpty()
+                        ? Uni.createFrom().failure(new IllegalStateException(keyLock.notGranted(hash)))
+                        : Uni.createFrom().voidItem());
+    }
+
+    /** A native query of a lock statement, with numbered parameters, that doesn't flush the session. */
+    static Mutiny.Query<Object> nativeQuery(Mutiny.QueryProducer session, LockStatement statement) {
+        Mutiny.Query<Object> query = session.createNativeQuery(statement.numberedSql());
+        query.setFlushMode(QueryFlushMode.NO_FLUSH);
+        for (int i = 0; i < statement.parameters().size(); i++) {
+            query.setParameter(i + 1, statement.parameters().get(i));
+        }
+        return query;
     }
 
     private boolean inReactiveTransactional() {

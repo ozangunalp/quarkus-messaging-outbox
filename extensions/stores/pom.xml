@@ -11,6 +11,11 @@
     <name>Quarkus Messaging Outbox - Stores</name>
     <modules>
         <module>persistence</module>
+        <module>sql</module>
+        <module>postgresql</module>
+        <module>mysql</module>
+        <module>mssql</module>
+        <module>oracle</module>
         <module>hibernate-orm</module>
         <module>hibernate-reactive</module>
         <module>jdbc</module>

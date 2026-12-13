@@ -54,7 +54,15 @@ public interface OutboxWriter {
          * The store honours {@code outbox.remove-after-insert}: it deletes the record in the transaction that writes
          * it. Without it, a channel that sets {@code outbox.remove-after-insert=true} is refused at startup.
          */
-        REMOVE_AFTER_INSERT
+        REMOVE_AFTER_INSERT,
+
+        /**
+         * The store honours {@code outbox.locked-write}: on an ordered channel, {@link #write} takes a lock scoped to
+         * the caller's transaction on the record's ordering scope (the channel and key with {@code ordering=key},
+         * the channel with {@code ordering=strict}) before inserting it. Two writers of one scope then commit in the
+         * order they insert. Without it, a channel that sets {@code outbox.locked-write=true} is refused at startup.
+         */
+        LOCKED_WRITE
     }
 
     /** Creates the writer for one channel. Implementations are CDI beans qualified with {@code @Identifier}. */

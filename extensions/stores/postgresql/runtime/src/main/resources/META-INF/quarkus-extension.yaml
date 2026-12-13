@@ -1,0 +1,12 @@
+name: Quarkus Messaging Outbox - Store PostgreSQL
+description: "PostgreSQL support for the SQL stores of Quarkus Messaging Outbox: the advisory lock of locked writes"
+metadata:
+  keywords:
+    - messaging
+    - messaging-outbox
+    - postgresql
+    - outbox
+  categories:
+    - "messaging"
+  status: "experimental"
+  unlisted: true

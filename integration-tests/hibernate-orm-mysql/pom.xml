@@ -90,6 +90,20 @@
             <artifactId>awaitility</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- The deployment modules of the outbox extensions installed, so that Maven builds them first -->
+        <dependency>
+            <groupId>io.quarkiverse.messaging.outbox</groupId>
+            <artifactId>quarkus-messaging-outbox-store-mysql-deployment</artifactId>
+            <version>${project.version}</version>
+            <type>pom</type>
+            <scope>test</scope>
+            <exclusions>
+                <exclusion>
+                    <groupId>*</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
     </dependencies>
 
     <build>
@@ -122,6 +136,7 @@
                         <include>**/OutboxTwoRelaysTest.java</include>
                         <include>**/OutboxCustomTableNameTest.java</include>
                         <include>**/OutboxSchemaValidationTest.java</include>
+                        <include>**/HibernateOrmLockedWriteTest.java</include>
                     </includes>
                     <systemPropertyVariables>
                         <quarkus.datasource.db-kind>mysql</quarkus.datasource.db-kind>

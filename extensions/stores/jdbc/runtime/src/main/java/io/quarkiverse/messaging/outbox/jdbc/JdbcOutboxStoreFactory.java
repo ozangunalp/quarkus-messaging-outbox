@@ -5,6 +5,7 @@ import java.sql.SQLException;
 import java.time.Clock;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import jakarta.enterprise.context.ApplicationScoped;
@@ -22,8 +23,13 @@ import org.jboss.logging.Logger;
 
 import io.agroal.api.AgroalDataSource;
 import io.quarkiverse.messaging.outbox.runtime.OutboxConfig;
+import io.quarkiverse.messaging.outbox.runtime.OutboxRuntimeConfig;
 import io.quarkiverse.messaging.outbox.spi.OutboxStore;
 import io.quarkiverse.messaging.outbox.spi.OutboxStoreContext;
+import io.quarkiverse.messaging.outbox.store.sql.KeyLock;
+import io.quarkiverse.messaging.outbox.store.sql.KeyLockSetup;
+import io.quarkiverse.messaging.outbox.store.sql.LockedWrite;
+import io.quarkiverse.messaging.outbox.store.sql.OutboxDatabase;
 import io.quarkus.datasource.common.runtime.DataSourceUtil;
 import io.smallrye.common.annotation.Identifier;
 
@@ -58,8 +64,18 @@ public class JdbcOutboxStoreFactory implements OutboxStore.Factory {
     @Inject
     JdbcOutboxConfig config;
 
+    @Inject
+    OutboxRuntimeConfig outboxConfig;
+
+    @Inject
+    @Any
+    Instance<OutboxDatabase> databases;
+
     /** The dialect of each datasource, once its tables have been checked. */
     private final Map<String, JdbcDialect> prepared = new ConcurrentHashMap<>();
+
+    /** The locks prepared on each datasource: the datasource name and the lock's description. */
+    private final Set<String> preparedLocks = ConcurrentHashMap.newKeySet();
 
     @Override
     public OutboxStore create(OutboxStoreContext context) {
@@ -85,8 +101,44 @@ public class JdbcOutboxStoreFactory implements OutboxStore.Factory {
                 .flatMap(cfg -> cfg.getOptionalValue("outbox.require-transaction", Boolean.class))
                 .orElse(!optimistic);
 
+        String ordering = OutboxConfig.ordering(channelConfig);
+        KeyLock keyLock = OutboxConfig.lockedWrite(channelConfig)
+                ? LockedWrite.setUp(context.getChannel(), OutboxConfig.lockedWriteSetting(channelConfig).isPresent(),
+                        ordering, () -> keyLock(context.getChannel(), channelConfig, dialect, dataSource,
+                                dataSourceName, transactionManager),
+                        log::warn)
+                : null;
+
         return new JdbcOutboxStore(dataSource, dialect, tables, txRegistries.get(), transactionManager, context,
-                Clock.systemUTC(), requireTransaction, OutboxConfig.removeAfterInsert(channelConfig));
+                Clock.systemUTC(), requireTransaction, OutboxConfig.removeAfterInsert(channelConfig), keyLock,
+                ordering);
+    }
+
+    /**
+     * Chooses the lock of a channel's locked writes and, once per datasource and lock, prepares it: the lock table
+     * when the lock uses it, and the startup check.
+     */
+    private KeyLock keyLock(String channel, Config channelConfig, JdbcDialect dialect, AgroalDataSource dataSource,
+            String dataSourceName, TransactionManager transactionManager) {
+        KeyLock lock = KeyLock.choose(channel, OutboxConfig.lockedWriteLock(channelConfig), dialect.dbKind(),
+                databases, outboxConfig.keyLockTableName());
+        lock.warning().ifPresent(log::warn);
+        log.infof("Channel '%s': locked writes with %s (%s, datasource %s)", channel, lock.description(),
+                dialect.productName(), dataSourceName);
+        if (preparedLocks.add(dataSourceName + "|" + lock.description())) {
+            Transaction suspended = suspend(transactionManager);
+            try {
+                KeyLockSetup.prepare(dataSource::getConnection, lock, channel, "datasource '" + dataSourceName + "'",
+                        config.createTables(), "set quarkus.messaging-outbox.jdbc.create-tables=true in development",
+                        outboxConfig.lockedWrite().verify());
+            } catch (RuntimeException e) {
+                preparedLocks.remove(dataSourceName + "|" + lock.description());
+                throw e;
+            } finally {
+                resume(transactionManager, suspended);
+            }
+        }
+        return lock;
     }
 
     private AgroalDataSource dataSource(String name, String channel) {

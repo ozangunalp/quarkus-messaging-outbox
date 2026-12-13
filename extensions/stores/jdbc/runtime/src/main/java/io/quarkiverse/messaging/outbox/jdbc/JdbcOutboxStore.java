@@ -35,6 +35,8 @@ import io.quarkiverse.messaging.outbox.spi.OutboxStats;
 import io.quarkiverse.messaging.outbox.spi.OutboxStore;
 import io.quarkiverse.messaging.outbox.spi.OutboxStoreContext;
 import io.quarkiverse.messaging.outbox.spi.OutboxWrite;
+import io.quarkiverse.messaging.outbox.store.sql.KeyLock;
+import io.quarkiverse.messaging.outbox.store.sql.LockKeys;
 import io.quarkus.runtime.BlockingOperationControl;
 import io.smallrye.mutiny.Uni;
 import io.smallrye.mutiny.infrastructure.Infrastructure;
@@ -68,6 +70,8 @@ public class JdbcOutboxStore implements OutboxStore, HoldingWriter {
     private final Clock clock;
     private final boolean requireTransaction;
     private final boolean removeAfterInsert;
+    private final KeyLock keyLock;
+    private final String ordering;
 
     /**
      * @param transactionManager registers the synchronization of optimistic mode; {@code null} disables
@@ -78,6 +82,19 @@ public class JdbcOutboxStore implements OutboxStore, HoldingWriter {
     public JdbcOutboxStore(DataSource dataSource, JdbcDialect dialect, JdbcOutboxTables tables,
             TransactionSynchronizationRegistry txRegistry, TransactionManager transactionManager,
             OutboxStoreContext context, Clock clock, boolean requireTransaction, boolean removeAfterInsert) {
+        this(dataSource, dialect, tables, txRegistry, transactionManager, context, clock, requireTransaction,
+                removeAfterInsert, null, null);
+    }
+
+    /**
+     * @param keyLock the lock of locked writes ({@code outbox.locked-write}), taken before each insert of a record
+     *        with a scope; {@code null} when the channel doesn't lock
+     * @param ordering the channel's {@code outbox.ordering}, which gives the scope of a record
+     */
+    public JdbcOutboxStore(DataSource dataSource, JdbcDialect dialect, JdbcOutboxTables tables,
+            TransactionSynchronizationRegistry txRegistry, TransactionManager transactionManager,
+            OutboxStoreContext context, Clock clock, boolean requireTransaction, boolean removeAfterInsert,
+            KeyLock keyLock, String ordering) {
         this.dataSource = dataSource;
         this.dialect = dialect;
         this.recordTable = tables.recordTable();
@@ -88,14 +105,16 @@ public class JdbcOutboxStore implements OutboxStore, HoldingWriter {
         this.clock = clock;
         this.requireTransaction = requireTransaction;
         this.removeAfterInsert = removeAfterInsert;
+        this.keyLock = keyLock;
+        this.ordering = ordering;
     }
 
     @Override
     public Set<Feature> features() {
         // The rollback handler of optimistic mode runs from the commit hook, which needs the transaction manager.
         return transactionManager != null
-                ? EnumSet.of(Feature.COMMIT_HOOK, Feature.REMOVE_AFTER_INSERT)
-                : EnumSet.of(Feature.REMOVE_AFTER_INSERT);
+                ? EnumSet.of(Feature.COMMIT_HOOK, Feature.REMOVE_AFTER_INSERT, Feature.LOCKED_WRITE)
+                : EnumSet.of(Feature.REMOVE_AFTER_INSERT, Feature.LOCKED_WRITE);
     }
 
     public JdbcDialect dialect() {
@@ -162,6 +181,7 @@ public class JdbcOutboxStore implements OutboxStore, HoldingWriter {
     }
 
     private void insert(Connection connection, OutboxRecord record) throws SQLException {
+        lock(connection, record);
         Instant now = clock.instant();
         String sql = "insert into " + recordTable + " (outbox_id, channel, msg_key, payload, payload_type, headers,"
                 + " status, attempts, next_attempt_at, claimed_by, claimed_until, created_at)"
@@ -201,6 +221,21 @@ public class JdbcOutboxStore implements OutboxStore, HoldingWriter {
                 statement.setLong(1, seq);
                 statement.executeUpdate();
             }
+        }
+    }
+
+    /**
+     * Takes the lock of locked writes on the record's scope, on the connection and in the transaction of the insert
+     * that follows: a writer of the same scope then waits until this transaction ends, so it inserts, and draws its
+     * {@code seq}, after this one commits.
+     */
+    private void lock(Connection connection, OutboxRecord record) throws SQLException {
+        if (keyLock == null) {
+            return;
+        }
+        String scope = LockKeys.scope(ordering, record.getMsgKey());
+        if (scope != null) {
+            keyLock.lock(connection, LockKeys.hash(context.getChannel(), scope));
         }
     }
 

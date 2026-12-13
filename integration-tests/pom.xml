@@ -23,4 +23,15 @@
         <module>debezium-cdc</module>
         <module>kafka-exactly-once</module>
     </modules>
+
+    <profiles>
+        <!-- Databases whose images are large, or emulated on ARM machines: mvn verify -Pall-databases -->
+        <profile>
+            <id>all-databases</id>
+            <modules>
+                <module>hibernate-orm-mssql</module>
+                <module>hibernate-orm-oracle</module>
+            </modules>
+        </profile>
+    </profiles>
 </project>
