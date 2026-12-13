@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>io.quarkiverse.messaging.outbox</groupId>
+        <artifactId>quarkus-messaging-outbox-integration-tests</artifactId>
+        <version>999-SNAPSHOT</version>
+    </parent>
+    <artifactId>quarkus-messaging-outbox-integration-tests-jdbc-hibernate-orm</artifactId>
+    <name>Quarkus Messaging Outbox - Integration Tests - JDBC store next to Hibernate ORM</name>
+
+    <!--
+        The JDBC store in an application that also uses Hibernate ORM and its outbox store: the two share the
+        transaction's connection, and each relays the other's rows. In its own module, so that the JDBC store's
+        own tests run without Hibernate.
+    -->
+
+    <properties>
+        <native.surefire.skip>false</native.surefire.skip>
+    </properties>
+
+    <dependencies>
+        <dependency>
+            <groupId>io.quarkiverse.messaging.outbox</groupId>
+            <artifactId>quarkus-messaging-outbox-jdbc-deployment</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.quarkiverse.messaging.outbox</groupId>
+            <artifactId>quarkus-messaging-outbox-hibernate-orm-deployment</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.quarkiverse.messaging.outbox</groupId>
+            <artifactId>quarkus-messaging-outbox-jackson-deployment</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.quarkus</groupId>
+            <artifactId>quarkus-junit-internal</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.quarkus</groupId>
+            <artifactId>quarkus-jdbc-postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.quarkus</groupId>
+            <artifactId>quarkus-jdbc-mysql</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.assertj</groupId>
+            <artifactId>assertj-core</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.awaitility</groupId>
+            <artifactId>awaitility</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <executions>
+                    <!-- The default execution runs on PostgreSQL, the db-kind the test sets. This one on MySQL, where
+                         the UUID and timestamp encodings differ: the system property overrides the test's. -->
+                    <execution>
+                        <id>mysql</id>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <systemPropertyVariables>
+                                <quarkus.datasource.db-kind>mysql</quarkus.datasource.db-kind>
+                            </systemPropertyVariables>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+
+    <profiles>
+        <!-- The CI native build passes -Dnative.surefire.skip: these JVM tests already ran in the main build. -->
+        <profile>
+            <id>native-image</id>
+            <activation>
+                <property>
+                    <name>native</name>
+                </property>
+            </activation>
+            <build>
+                <plugins>
+                    <plugin>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <skipTests>${native.surefire.skip}</skipTests>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
+</project>

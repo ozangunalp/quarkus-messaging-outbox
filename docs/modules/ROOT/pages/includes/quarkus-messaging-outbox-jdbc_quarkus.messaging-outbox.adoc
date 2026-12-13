@@ -1,0 +1,32 @@
+[.configuration-legend]
+icon:lock[title=Fixed at build time] Configuration property fixed at build time - All other configuration properties are overridable at runtime
+[.configuration-reference.searchable, cols="80,.^10,.^10"]
+|===
+
+h|[.header-title]##Configuration property##
+h|Type
+h|Default
+
+a| [[quarkus-messaging-outbox-jdbc_quarkus-messaging-outbox-jdbc-create-tables]] [.property-path]##link:#quarkus-messaging-outbox-jdbc_quarkus-messaging-outbox-jdbc-create-tables[`+++quarkus.messaging-outbox.jdbc.create-tables+++`]##
+ifdef::add-copy-button-to-config-props[]
+config_property_copy_button:+++quarkus.messaging-outbox.jdbc.create-tables+++[]
+endif::add-copy-button-to-config-props[]
+
+
+[.description]
+--
+Whether the JDBC store creates the outbox tables at startup when the record table is missing, with the documented DDL for the database. Meant for development and tests: in production, create the tables with your migrations.
+
+
+ifdef::add-copy-button-to-env-var[]
+Environment variable: env_var_with_copy_button:+++QUARKUS_MESSAGING_OUTBOX_JDBC_CREATE_TABLES+++[]
+endif::add-copy-button-to-env-var[]
+ifndef::add-copy-button-to-env-var[]
+Environment variable: `+++QUARKUS_MESSAGING_OUTBOX_JDBC_CREATE_TABLES+++`
+endif::add-copy-button-to-env-var[]
+--
+|boolean
+|`+++false+++`
+
+|===
+

@@ -13,5 +13,6 @@
         <module>persistence</module>
         <module>hibernate-orm</module>
         <module>hibernate-reactive</module>
+        <module>jdbc</module>
     </modules>
 </project>

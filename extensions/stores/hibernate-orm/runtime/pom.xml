@@ -47,8 +47,10 @@
                         <goals><goal>extension-descriptor</goal></goals>
                         <configuration>
                             <deployment>${project.groupId}:${project.artifactId}-deployment:${project.version}</deployment>
+                            <!-- Hibernate ORM as well as JTA: an application on the JDBC store has JTA but no Hibernate -->
                             <dependencyCondition>
                                 <artifact>io.quarkus:quarkus-narayana-jta</artifact>
+                                <artifact>io.quarkus:quarkus-hibernate-orm</artifact>
                             </dependencyCondition>
                         </configuration>
                     </execution>
