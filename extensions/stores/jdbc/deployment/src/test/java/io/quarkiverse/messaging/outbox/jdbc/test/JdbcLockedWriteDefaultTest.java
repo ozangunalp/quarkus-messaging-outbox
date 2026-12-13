@@ -43,7 +43,7 @@ public class JdbcLockedWriteDefaultTest {
                     SimpleStringMapper.class))
             .overrideConfigKey("quarkus.datasource.db-kind", "postgresql")
             .overrideConfigKey("quarkus.datasource.devservices.init-script-path",
-                    "META-INF/quarkus-messaging-outbox/jdbc/postgresql.sql")
+                    "init-outbox-tables.sql")
             .overrideConfigKey("quarkus.messaging-outbox.key-lock-table-name", "missing_key_lock")
             .overrideConfigKey("quarkus.transaction-manager.default-transaction-timeout", "PT60S")
             .overrideConfigKey(channel(NATIVE, "connector"), "test-collector")

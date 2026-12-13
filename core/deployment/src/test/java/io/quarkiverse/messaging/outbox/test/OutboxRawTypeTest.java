@@ -17,7 +17,16 @@ public class OutboxRawTypeTest {
     @RegisterExtension
     static final QuarkusExtensionTest config = new QuarkusExtensionTest()
             .withApplicationRoot(jar -> jar.addClasses(BadSender.class))
-            .setExpectedException(IllegalStateException.class);
+            .assertException(t -> {
+                while (t != null) {
+                    if (t instanceof IllegalStateException && t.getMessage() != null
+                            && t.getMessage().contains("Raw OutboxEmitter")) {
+                        return;
+                    }
+                    t = t.getCause();
+                }
+                fail("Expected an IllegalStateException about raw OutboxEmitter");
+            });
 
     @Test
     void rawOutboxEmitterFailsTheBuild() {
